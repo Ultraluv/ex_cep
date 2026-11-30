@@ -1,0 +1,276 @@
+defmodule ExCEP.Cluster.Server do
+  @moduledoc """
+  Edge Cluster (Master) TCP/TLS server and Gateway session registry.
+
+  Listens on a CEP channel port (`9901` for `:management` or `9902` for `:business`,
+  or port `0` for OS-assigned ephemeral ports in tests), spawns an `ExCEP.Cluster.Session`
+  per connected Edge Gateway, and routes Cluster -> Gateway commands by `gateway_id`.
+  """
+
+  use GenServer
+  require Logger
+
+  alias ExCEP.Codec.DataAsdu
+  alias ExCEP.Cluster.{DefaultHandler, Session}
+  alias ExCEP.Config
+  alias ExCEP.Telemetry
+  alias ExCEP.Transport.Socket
+
+  defstruct [
+    :listen_socket,
+    :acceptor_pid,
+    :port,
+    :channel,
+    :session_opts,
+    # %{gateway_id => session_pid}
+    sessions: %{},
+    # %{session_pid => gateway_id}
+    pid_to_gw: %{}
+  ]
+
+  # ---------------------------------------------------------------------------
+  # Public API
+  # ---------------------------------------------------------------------------
+
+  @spec start_link(keyword()) :: GenServer.on_start()
+  def start_link(opts \\ []) do
+    GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
+  end
+
+  @doc "Stops the Cluster server and closes all active sessions."
+  @spec stop(GenServer.server()) :: :ok
+  def stop(server), do: GenServer.stop(server, :normal)
+
+  @doc "Returns the bound TCP listening port."
+  @spec port(GenServer.server()) :: :inet.port_number()
+  def port(server), do: GenServer.call(server, :port)
+
+  @doc "Returns the list of currently connected and authenticated `gateway_id`s."
+  @spec list_gateways(GenServer.server()) :: [String.t()]
+  def list_gateways(server), do: GenServer.call(server, :list_gateways)
+
+  @doc "Looks up the active `ExCEP.Cluster.Session` pid for `gateway_id`."
+  @spec get_session(GenServer.server(), String.t()) :: {:ok, pid()} | {:error, :not_connected}
+  def get_session(server, gateway_id), do: GenServer.call(server, {:get_session, gateway_id})
+
+  @doc "Sends a one-way `%DataAsdu{}` to the connected `gateway_id`."
+  @spec send_asdu(GenServer.server(), String.t(), DataAsdu.t(), keyword()) ::
+          :ok | {:error, term()}
+  def send_asdu(server, gateway_id, %DataAsdu{} = asdu, opts \\ []) do
+    with {:ok, session} <- get_session(server, gateway_id) do
+      Session.send_asdu(session, asdu, opts)
+    end
+  end
+
+  @doc "Sends a `%DataAsdu{}` request to `gateway_id` and awaits its correlated response."
+  @spec request(GenServer.server(), String.t(), DataAsdu.t(), keyword()) ::
+          {:ok, DataAsdu.t()} | {:error, term()}
+  def request(server, gateway_id, %DataAsdu{} = asdu, opts \\ []) do
+    meta = %{gateway_id: gateway_id, fun_name: asdu.fun_name, mid: asdu.mid}
+
+    Telemetry.span([:ex_cep, :cluster, :request], meta, fn ->
+      res =
+        with {:ok, session} <- get_session(server, gateway_id) do
+          Session.request(session, asdu, opts)
+        end
+
+      {res, Map.put(meta, :status, if(match?({:ok, _}, res), do: :ok, else: :error))}
+    end)
+  end
+
+  @doc "Pulls a file from a connected Gateway using Section 6.2.1 (`FileGet` + `FileDataTrans`)."
+  @spec pull_file(GenServer.server(), String.t(), String.t(), keyword()) ::
+          {:ok, binary()} | {:error, term()}
+  def pull_file(server, gateway_id, remote_path, opts \\ []) do
+    with {:ok, session} <- get_session(server, gateway_id) do
+      Session.pull_file(session, remote_path, opts)
+    end
+  end
+
+  @doc "Pushes a binary file to a connected Gateway using Section 6.2.2 (`FileSend` + `FileDataTrans`)."
+  @spec push_file(GenServer.server(), String.t(), String.t(), binary(), keyword()) ::
+          :ok | {:error, term()}
+  def push_file(server, gateway_id, remote_path, content, opts \\ []) when is_binary(content) do
+    ExCEP.Gateway.FileTransfer.push_binary(
+      &request(server, gateway_id, &1, opts),
+      gateway_id,
+      remote_path,
+      content,
+      opts
+    )
+  end
+
+  # ---------------------------------------------------------------------------
+  # GenServer Callbacks
+  # ---------------------------------------------------------------------------
+
+  @impl true
+  def init(opts) do
+    channel = Keyword.get(opts, :channel, :business)
+
+    default_port =
+      case channel do
+        :management -> Config.get(:management_port)
+        :business -> Config.get(:business_port)
+      end
+
+    listen_port = Keyword.get(opts, :port, default_port)
+    tls_opts = Keyword.get(opts, :tls) || Keyword.get(opts, :tls_options)
+
+    listen_opts =
+      [
+        tls_options: tls_opts,
+        ip: Keyword.get(opts, :ip),
+        ipv6: Keyword.get(opts, :ipv6, false)
+      ]
+
+    case Socket.listen(listen_port, listen_opts) do
+      {:ok, listen_socket} ->
+        {:ok, {_ip, bound_port}} = Socket.sockname(listen_socket)
+
+        session_opts = [
+          server: self(),
+          channel: channel,
+          master_name: Keyword.get(opts, :master_name, "ExCEP-Cluster"),
+          local_ip: Keyword.get(opts, :local_ip),
+          signer: Keyword.get(opts, :signer),
+          cipher: Keyword.get(opts, :cipher),
+          compat: Keyword.get(opts, :compat, %ExCEP.Compat{}),
+          authenticator: Keyword.get(opts, :authenticator),
+          handler: Keyword.get(opts, :handler, DefaultHandler),
+          handler_opts: Keyword.get(opts, :handler_opts, []),
+          require_auth: Keyword.get(opts, :require_auth, Config.get(:require_auth)),
+          sign_control: Keyword.get(opts, :sign_control, Config.get(:require_control_signature)),
+          compress: Keyword.get(opts, :compress, :auto),
+          compress_threshold_bytes:
+            Keyword.get(opts, :compress_threshold_bytes, Config.get(:compress_threshold_bytes)),
+          heartbeat_interval_ms:
+            Keyword.get(opts, :heartbeat_interval_ms, Config.get(:heartbeat_interval_ms)),
+          heartbeat_timeout_ms:
+            Keyword.get(opts, :heartbeat_timeout_ms, Config.get(:heartbeat_timeout_ms))
+        ]
+
+        server_pid = self()
+        acceptor = spawn_link(fn -> accept_loop(listen_socket, server_pid, session_opts) end)
+
+        Telemetry.execute([:ex_cep, :cluster, :server, :start], %{}, %{
+          port: bound_port,
+          channel: channel
+        })
+
+        {:ok,
+         %__MODULE__{
+           listen_socket: listen_socket,
+           acceptor_pid: acceptor,
+           port: bound_port,
+           channel: channel,
+           session_opts: session_opts
+         }}
+
+      {:error, reason} ->
+        {:stop, reason}
+    end
+  end
+
+  @impl true
+  def handle_call(:port, _from, state), do: {:reply, state.port, state}
+  def handle_call(:list_gateways, _from, state), do: {:reply, Map.keys(state.sessions), state}
+
+  def handle_call({:get_session, gw_id}, _from, state) do
+    case Map.get(state.sessions, gw_id) do
+      nil -> {:reply, {:error, :not_connected}, state}
+      pid -> {:reply, {:ok, pid}, state}
+    end
+  end
+
+  @impl true
+  def handle_info({:session_authenticated, pid, gw_id, _channel}, state) do
+    Process.monitor(pid)
+
+    # Close stale session if the same gateway_id reconnects before old TCP session expires
+    case Map.get(state.sessions, gw_id) do
+      old_pid when is_pid(old_pid) and old_pid != pid ->
+        if Process.alive?(old_pid), do: Session.close(old_pid)
+
+      _ ->
+        :ok
+    end
+
+    sessions = Map.put(state.sessions, gw_id, pid)
+    pid_to_gw = Map.put(state.pid_to_gw, pid, gw_id)
+    {:noreply, %{state | sessions: sessions, pid_to_gw: pid_to_gw}}
+  end
+
+  def handle_info({:session_closed, pid, _gw_id}, state) do
+    {:noreply, remove_session(state, pid)}
+  end
+
+  def handle_info({:DOWN, _ref, :process, pid, _reason}, state) do
+    {:noreply, remove_session(state, pid)}
+  end
+
+  def handle_info(_msg, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, state) do
+    if state.listen_socket, do: Socket.close(state.listen_socket)
+
+    Enum.each(state.sessions, fn {_gw, pid} ->
+      if Process.alive?(pid), do: Session.close(pid)
+    end)
+
+    Telemetry.execute([:ex_cep, :cluster, :server, :stop], %{}, %{
+      port: state.port,
+      channel: state.channel
+    })
+
+    :ok
+  end
+
+  defp remove_session(state, pid) do
+    case Map.pop(state.pid_to_gw, pid) do
+      {nil, _} ->
+        state
+
+      {gw_id, pid_to_gw} ->
+        sessions =
+          if Map.get(state.sessions, gw_id) == pid,
+            do: Map.delete(state.sessions, gw_id),
+            else: state.sessions
+
+        %{state | sessions: sessions, pid_to_gw: pid_to_gw}
+    end
+  end
+
+  defp accept_loop(listen_socket, server_pid, session_opts) do
+    case Socket.accept(listen_socket) do
+      {:ok, client_socket} ->
+        # Start session unlinked so a single bad/crashing client cannot bring down the server
+        case Session.start([socket: client_socket] ++ session_opts) do
+          {:ok, session_pid} ->
+            case Socket.controlling_process(client_socket, session_pid) do
+              :ok ->
+                send(session_pid, :socket_ready)
+
+              {:error, _reason} ->
+                Socket.close(client_socket)
+                Session.close(session_pid)
+            end
+
+          {:error, reason} ->
+            Logger.warning("[ExCEP.Cluster.Server] Failed to start session: #{inspect(reason)}")
+            Socket.close(client_socket)
+        end
+
+        accept_loop(listen_socket, server_pid, session_opts)
+
+      {:error, :closed} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("[ExCEP.Cluster.Server] Accept error: #{inspect(reason)}")
+        Process.sleep(100)
+        accept_loop(listen_socket, server_pid, session_opts)
+    end
+  end
+end

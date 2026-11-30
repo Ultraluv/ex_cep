@@ -1,0 +1,203 @@
+{
+  "schema": "Q/CSG XXXXXXX.1-202X simplified model",
+  "profile": {
+    "model": "AABB_ABC-1122C_J_V1.00",
+    "modelDesc": "XXXX风机测量装置",
+    "version": "V1.00",
+    "manufacturerId": "AABB",
+    "manufacturerDesc": "XXXXX公司",
+    "devType": "ABC-1122C"
+  },
+  "services": [
+    {
+      "serviceId": "parameter",
+      "description": "参数",
+      "DOs": [
+        {
+          "LDname": "PROT",
+          "LNtype": "LPHD",
+          "LNinst": "1",
+          "DOname": "FanTyp",
+          "description": "风机型号",
+          "DOtype": "DPL",
+          "datatype": "String",
+          "max": "",
+          "min": "",
+          "maxlength": "64",
+          "step": "",
+          "unit": "",
+          "deadzonetype": "",
+          "deadzoneval": ""
+        },
+        {
+          "LDname": "PROT",
+          "LNtype": "LPHD",
+          "LNinst": "1",
+          "DOname": "WTurbMdl",
+          "description": "风轮机类型",
+          "DOtype": "DPL",
+          "datatype": "String",
+          "max": "",
+          "min": "",
+          "maxlength": "64",
+          "step": "",
+          "unit": "",
+          "deadzonetype": "",
+          "deadzoneval": ""
+        }
+      ]
+    },
+    {
+      "serviceId": "analog",
+      "description": "遥测",
+      "DOs": [
+        {
+          "LDname": "PROT",
+          "LNtype": "WndSTMP1",
+          "LNinst": "1",
+          "DOname": "EnvTmp",
+          "description": "环境温度",
+          "DOtype": "MV",
+          "datatype": "Float",
+          "max": "2147483647",
+          "min": "-2147483647",
+          "maxlength": "20",
+          "step": "",
+          "unit": "℃",
+          "deadzonetype": "0",
+          "deadzoneval": "0.01"
+        },
+        {
+          "LDname": "PROT",
+          "LNtype": "WndRsynMMXN1",
+          "LNinst": "1",
+          "DOname": "PhV_phsA",
+          "description": "并网点A相电压",
+          "DOtype": "CMV",
+          "datatype": "Float",
+          "max": "2147483647",
+          "min": "-2147483647",
+          "maxlength": "20",
+          "step": "",
+          "unit": "V",
+          "deadzonetype": "0",
+          "deadzoneval": "0.01"
+        }
+      ]
+    },
+    {
+      "serviceId": "discrete",
+      "description": "遥信",
+      "DOs": [
+        {
+          "LDname": "PROT",
+          "LNtype": "WndGGIO1",
+          "LNinst": "1",
+          "DOname": "Fan_Stop",
+          "description": "风电停机状态",
+          "DOtype": "SPS",
+          "datatype": "Boolean",
+          "max": "1",
+          "min": "0",
+          "maxlength": "20",
+          "step": "1",
+          "unit": "",
+          "deadzonetype": "",
+          "deadzoneval": ""
+        },
+        {
+          "LDname": "PROT",
+          "LNtype": "WndGGIO1",
+          "LNinst": "1",
+          "DOname": "Fan_Run",
+          "description": "风电运行状态",
+          "DOtype": "SPS",
+          "datatype": "Boolean",
+          "max": "1",
+          "min": "0",
+          "maxlength": "20",
+          "step": "1",
+          "unit": "",
+          "deadzonetype": "",
+          "deadzoneval": ""
+        }
+      ]
+    },
+    {
+      "description": "控制",
+      "serviceId": "control",
+      "DOs": [
+        {
+          "LDname": "PROT",
+          "LNtype": "WndGGIO2",
+          "LNinst": "1",
+          "DOname": "ACHzLimDly",
+          "description": "最大频率时延",
+          "DOtype": "ASG",
+          "datatype": "Float",
+          "max": "",
+          "min": "",
+          "maxlength": "20",
+          "step": "0.01",
+          "unit": "",
+          "deadzonetype": "",
+          "deadzoneval": ""
+        },
+        {
+          "LDname": "PROT",
+          "LNtype": "WndGGIO2",
+          "LNinst": "1",
+          "DOname": "SE_Sw",
+          "description": "并网发电控制",
+          "DOtype": "DPC",
+          "datatype": "DBool",
+          "max": "",
+          "min": "",
+          "maxlength": "20",
+          "step": "1",
+          "unit": "",
+          "deadzonetype": "",
+          "deadzoneval": ""
+        }
+      ]
+    },
+    {
+      "description": "累加量",
+      "serviceId": "accumulator",
+      "DOs": [
+        {
+          "LDname": "PROT",
+          "LNtype": "WndMMXU1",
+          "LNinst": "1",
+          "DOname": "SupWh",
+          "description": "当前正向有功总电能",
+          "DOtype": "MV",
+          "datatype": "Double",
+          "max": "",
+          "min": "",
+          "maxlength": "64",
+          "step": "0.01",
+          "unit": "kWh",
+          "deadzonetype": "1",
+          "deadzoneval": "0.01"
+        },
+        {
+          "LDname": "PROT",
+          "LNtype": "WndMMXU1",
+          "LNinst": "1",
+          "DOname": "RtlWh",
+          "description": "当前反向有功总电能",
+          "DOtype": "MV",
+          "datatype": "Double",
+          "max": "",
+          "min": "",
+          "maxlength": "64",
+          "step": "0.01",
+          "unit": "kWh",
+          "deadzonetype": "1",
+          "deadzoneval": "0.01"
+        }
+      ]
+    }
+  ]
+}
