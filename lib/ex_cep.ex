@@ -37,7 +37,7 @@ defmodule ExCEP do
 
   alias ExCEP.Cluster.{ControlClient, ManagementClient, Server}
   alias ExCEP.Gateway.{Client, DualChannel, ReconnectWorker}
-  alias ExCEP.Model.{Consistency, IcdParser, Parser}
+  alias ExCEP.Model.{Catalog, Consistency, IcdParser, Parser}
 
   @doc "Returns the current `ExCEP` package version string."
   @spec version() :: String.t()
@@ -141,4 +141,10 @@ defmodule ExCEP do
 
   @doc "Verifies TS2.1 Section 9.3 consistency between an ICD model and a simplified JSON model."
   defdelegate verify_model_consistency(icd_model, json_model), to: Consistency, as: :verify
+
+  @doc "Builds a TS2.1 standard `%ExCEP.Model{}` from the built-in 5-domain/26-device catalog."
+  defdelegate build_standard_model(domain, device, opts \\ []), to: Catalog, as: :build_model
+
+  @doc "Looks up a TS2.1 standard Logical Node (e.g. `\"SlrBrkMMXU\"`) and its Appendix A DOs."
+  defdelegate lookup_logical_node(ln_name), to: Catalog, as: :get_logical_node
 end

@@ -11,7 +11,7 @@ Pure Elixir implementation of the **China Southern Power Grid (CSG) CEP** Edge G
 | Telemetry | `ExCEP.Telemetry` (`:telemetry ~> 1.4`) |
 | Common Types & Error Codes | `ExCEP.Common.{ErrorCode, AlarmEvent, Timestamp, Types}` |
 | National Crypto (SM2/SM3/SM4) | `ExCEP.Crypto.{Signer, NoopSigner, SM2, SM3, SM4}` |
-| Device Model Parser (TS2.1) | `ExCEP.Model`, `ExCEP.Model.{Point, Service, Parser, IcdParser, Consistency}` |
+| Device Model Parser & Catalog (TS2.1) | `ExCEP.Model`, `ExCEP.Model.{Point, Service, Parser, IcdParser, Consistency, Catalog}` (5 domains, 26 devices, 168 LNs, 1,395 DOs) |
 | APDU & ASDU Codecs | `ExCEP.Codec.{Frame, AuthAsdu, DataAsdu}` |
 | Service Codecs | `ExCEP.Codec.Services.{Common, Management, Business}` |
 | TCP / TLS / Cipher Transport | `ExCEP.Transport.{ConnectionParams, Socket, Cipher, NoopCipher, FrameChannel}` |

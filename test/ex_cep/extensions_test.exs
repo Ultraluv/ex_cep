@@ -7,7 +7,7 @@ defmodule ExCEP.ExtensionsTest do
   alias ExCEP.Crypto.{SM2, SM4}
   alias ExCEP.Gateway.ReconnectWorker
   alias ExCEP.Model
-  alias ExCEP.Model.{Parser, Point}
+  alias ExCEP.Model.{Catalog, Parser, Point}
 
   describe "SM4 (GB/T 32907-2016)" do
     test "matches official GB/T 32907 single-block test vector" do
@@ -207,6 +207,40 @@ defmodule ExCEP.ExtensionsTest do
       {:error, diffs} = ExCEP.verify_model_consistency(icd_model, bad_json)
       assert Enum.any?(diffs, &match?({:description_mismatch, _, _, "篡改描述"}, &1))
       assert Enum.any?(diffs, &match?({:do_type_mismatch, _, "DPL", "SPS"}, &1))
+    end
+
+    test "ExCEP.Model.Catalog provides all 5 domains, 26 devices, 168 LNs (SlrBrkMMXU etc.), builder & mandatory check" do
+      assert Catalog.domains() == [:solar, :storage, :charging, :wind, :distribution]
+      assert length(Catalog.list_devices()) == 26
+      assert length(Catalog.list_logical_nodes()) == 168
+
+      # Verify representative LNs across all 5 domains
+      for ln <- ~w(SlrBrkMMXU SlrInvMMXU StoBatMMXU ChgPilZBAT WndFanMMXU TtuLinMMXU) do
+        assert {:ok, %{"ln_name" => ^ln, "dos" => dos}} = ExCEP.lookup_logical_node(ln)
+        assert is_list(dos) and dos != []
+      end
+
+      # Search standard DOs by Chinese description
+      matches = Catalog.search_dos("并网点")
+      assert matches != []
+
+      # Build a standard solar grid_breaker model, serialize to JSON, re-parse with strict TS2.1 validation
+      {:ok, brk_model} =
+        ExCEP.build_standard_model(:solar, :grid_breaker,
+          model: "CSG_BRK01_J_V1.00",
+          manufacturer_id: "CSG",
+          dev_type: "BRK01"
+        )
+
+      {:ok, brk_json} = Parser.to_json(brk_model)
+      assert {:ok, parsed_brk} = Parser.parse_json(brk_json)
+      assert :ok == Catalog.check_mandatory_points(parsed_brk, :solar, :grid_breaker)
+
+      # Empty model fails mandatory DO check
+      empty_model = %{parsed_brk | services: []}
+
+      assert {:error, {:missing_mandatory_dos, [_ | _]}} =
+               Catalog.check_mandatory_points(empty_model, :solar, :grid_breaker)
     end
   end
 
