@@ -20,7 +20,7 @@ defmodule ExCEP.MixProject do
 
   def application do
     [
-      extra_applications: [:logger, :ssl, :crypto]
+      extra_applications: [:logger, :ssl, :crypto, :xmerl]
     ]
   end
 

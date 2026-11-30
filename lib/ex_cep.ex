@@ -37,7 +37,7 @@ defmodule ExCEP do
 
   alias ExCEP.Cluster.{ControlClient, ManagementClient, Server}
   alias ExCEP.Gateway.{Client, DualChannel, ReconnectWorker}
-  alias ExCEP.Model.Parser
+  alias ExCEP.Model.{Consistency, IcdParser, Parser}
 
   @doc "Returns the current `ExCEP` package version string."
   @spec version() :: String.t()
@@ -123,9 +123,22 @@ defmodule ExCEP do
   defdelegate update_parameters(server, gateway_id, device_id, para_list, opts \\ []),
     to: ControlClient
 
-  @doc "Parses a CSG CEP TS2.1 device model JSON file from disk into `%ExCEP.Model{}`."
-  defdelegate parse_model(path, opts \\ []), to: Parser, as: :parse_file
+  @doc "Parses a CSG CEP TS2.1 device model file (`.json` or `.icd`) from disk into `%ExCEP.Model{}`."
+  @spec parse_model(Path.t(), keyword()) :: {:ok, ExCEP.Model.t()} | {:error, term()}
+  def parse_model(path, opts \\ []) when is_binary(path) do
+    if String.ends_with?(path, ".icd") do
+      IcdParser.parse_file(path, opts)
+    else
+      Parser.parse_file(path, opts)
+    end
+  end
 
-  @doc "Parses a CSG CEP TS2.1 device model JSON binary into `%ExCEP.Model{}`."
+  @doc "Parses a CSG CEP TS2.1 simplified JSON model binary into `%ExCEP.Model{}`."
   defdelegate parse_model_json(json, opts \\ []), to: Parser, as: :parse_json
+
+  @doc "Parses a CSG CEP TS2.1 DL/T 860 `.icd` XML binary into `%ExCEP.Model{}`."
+  defdelegate parse_model_icd(xml, opts \\ []), to: IcdParser, as: :parse_xml
+
+  @doc "Verifies TS2.1 Section 9.3 consistency between an ICD model and a simplified JSON model."
+  defdelegate verify_model_consistency(icd_model, json_model), to: Consistency, as: :verify
 end

@@ -186,6 +186,28 @@ defmodule ExCEP.ExtensionsTest do
 
       assert {:error, {:invalid_datatype, "BadType"}} = Parser.parse_json(Jason.encode!(bad_dt))
     end
+
+    test "parses DL/T 860 .icd file via :xmerl and verifies TS2.1 Section 9.3 ICD-JSON consistency" do
+      icd_path = Path.expand("../../examples/AABB_ABC-1122C_I_V1.00.icd", __DIR__)
+      json_path = Path.expand("../../examples/AABB_ABC-1122C_J_V1.00.json", __DIR__)
+
+      {:ok, icd_model} = ExCEP.parse_model(icd_path)
+      {:ok, json_model} = ExCEP.parse_model(json_path)
+
+      assert icd_model.model == "AABB_ABC-1122C_I_V1.00"
+      assert length(Model.list_points(icd_model, nil)) == 10
+      assert :ok == ExCEP.verify_model_consistency(icd_model, json_model)
+
+      # Mutating a DO description or DOtype must be caught by consistency check
+      [first_svc | rest_svcs] = json_model.services
+      [first_do | rest_dos] = first_svc.dos
+      bad_do = %{first_do | description: "篡改描述", do_type: "SPS"}
+      bad_json = %{json_model | services: [%{first_svc | dos: [bad_do | rest_dos]} | rest_svcs]}
+
+      {:error, diffs} = ExCEP.verify_model_consistency(icd_model, bad_json)
+      assert Enum.any?(diffs, &match?({:description_mismatch, _, _, "篡改描述"}, &1))
+      assert Enum.any?(diffs, &match?({:do_type_mismatch, _, "DPL", "SPS"}, &1))
+    end
   end
 
   describe "ExCEP.Supervisor" do

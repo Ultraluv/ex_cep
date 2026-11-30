@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<SCL xmlns="http://www.iec.ch/61850/2003/SCL">
+  <Header id="AABB_ABC-1122C_I_V1.00" version="V1.00"/>
+  <IED name="AABB_ABC-1122C_I_V1.00" type="ABC-1122C" manufacturer="AABB" configVersion="V1.00" desc="XXXX风机测量装置">
+    <AccessPoint name="S1">
+      <Server>
+        <LDevice inst="PROT">
+          <LN0 lnClass="LLN0" inst="" lnType="LLN0_0"/>
+          <LN prefix="" lnClass="LPHD" inst="1" lnType="LPHD_1">
+            <DOI name="FanTyp" desc="风机型号"/>
+            <DOI name="WTurbMdl" desc="风轮机类型"/>
+          </LN>
+          <LN prefix="Wnd" lnClass="STMP" inst="1" lnType="WndSTMP1">
+            <DOI name="EnvTmp" desc="环境温度"/>
+          </LN>
+          <LN prefix="WndRsyn" lnClass="MMXN" inst="1" lnType="WndRsynMMXN1">
+            <DOI name="PhV_phsA" desc="并网点A相电压"/>
+          </LN>
+          <LN prefix="Wnd" lnClass="GGIO" inst="1" lnType="WndGGIO1">
+            <DOI name="Fan_Stop" desc="风电停机状态"/>
+            <DOI name="Fan_Run" desc="风电运行状态"/>
+          </LN>
+          <LN prefix="Wnd" lnClass="GGIO" inst="2" lnType="WndGGIO2">
+            <DOI name="ACHzLimDly" desc="最大频率时延"/>
+            <DOI name="SE_Sw" desc="并网发电控制"/>
+          </LN>
+          <LN prefix="Wnd" lnClass="MMXU" inst="1" lnType="WndMMXU1">
+            <DOI name="SupWh" desc="当前正向有功总电能"/>
+            <DOI name="RtlWh" desc="当前反向有功总电能"/>
+          </LN>
+        </LDevice>
+      </Server>
+    </AccessPoint>
+  </IED>
+  <DataTypeTemplates>
+    <LNodeType id="LLN0_0" lnClass="LLN0"/>
+    <LNodeType id="LPHD_1" lnClass="LPHD">
+      <DO name="FanTyp" type="DPL_1" desc="风机型号"/>
+      <DO name="WTurbMdl" type="DPL_1" desc="风轮机类型"/>
+    </LNodeType>
+    <LNodeType id="WndSTMP1" lnClass="STMP">
+      <DO name="EnvTmp" type="MV_1" desc="环境温度"/>
+    </LNodeType>
+    <LNodeType id="WndRsynMMXN1" lnClass="MMXN">
+      <DO name="PhV_phsA" type="CMV_1" desc="并网点A相电压"/>
+    </LNodeType>
+    <LNodeType id="WndGGIO1" lnClass="GGIO">
+      <DO name="Fan_Stop" type="SPS_1" desc="风电停机状态"/>
+      <DO name="Fan_Run" type="SPS_1" desc="风电运行状态"/>
+    </LNodeType>
+    <LNodeType id="WndGGIO2" lnClass="GGIO">
+      <DO name="ACHzLimDly" type="ASG_1" desc="最大频率时延"/>
+      <DO name="SE_Sw" type="DPC_1" desc="并网发电控制"/>
+    </LNodeType>
+    <LNodeType id="WndMMXU1" lnClass="MMXU">
+      <DO name="SupWh" type="MV_1" desc="当前正向有功总电能"/>
+      <DO name="RtlWh" type="MV_1" desc="当前反向有功总电能"/>
+    </LNodeType>
+    <DOType id="DPL_1" cdc="DPL"/>
+    <DOType id="MV_1" cdc="MV"/>
+    <DOType id="CMV_1" cdc="CMV"/>
+    <DOType id="SPS_1" cdc="SPS"/>
+    <DOType id="ASG_1" cdc="ASG"/>
+    <DOType id="DPC_1" cdc="DPC"/>
+  </DataTypeTemplates>
+</SCL>
