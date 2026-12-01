@@ -36,6 +36,7 @@ defmodule ExCEP do
   """
 
   alias ExCEP.Cluster.{ControlClient, ManagementClient, Server}
+  alias ExCEP.Crypto.Cert
   alias ExCEP.Gateway.{Client, DualChannel, ReconnectWorker}
   alias ExCEP.Model.{Catalog, Consistency, IcdParser, Parser}
 
@@ -147,4 +148,13 @@ defmodule ExCEP do
 
   @doc "Looks up a TS2.1 standard Logical Node (e.g. `\"SlrBrkMMXU\"`) and its Appendix A DOs."
   defdelegate lookup_logical_node(ln_name), to: Catalog, as: :get_logical_node
+
+  @doc "Parses an SM2 X.509 certificate from a PEM or DER binary."
+  defdelegate parse_cert(bin), to: Cert
+
+  @doc "Loads and parses an SM2 X.509 certificate file (`.pem`, `.crt`, `.cer`, `.der`)."
+  defdelegate parse_cert_file(path), to: Cert
+
+  @doc "Builds an `{ExCEP.Crypto.SM2, opts}` signer tuple from PEM/DER/file certificates and keys."
+  defdelegate build_sm2_signer(opts), to: Cert, as: :build_signer
 end

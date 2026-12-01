@@ -47,6 +47,25 @@ defmodule ExCEP.Crypto.SM2 do
     <<px::unsigned-big-256, py::unsigned-big-256>>
   end
 
+  @doc """
+  Normalizes and validates an SM2 public key into a 64-byte raw binary `<<X::256, Y::256>>`.
+
+  Accepts 64-byte raw, 65-byte uncompressed (`0x04 || X || Y`), 33-byte compressed
+  (`0x02/0x03 || X`), or `%ExCEP.Crypto.Cert{}`.
+  """
+  @spec normalize_public_key(binary() | struct()) :: {:ok, <<_::512>>} | {:error, term()}
+  def normalize_public_key(%{__struct__: ExCEP.Crypto.Cert, public_key: pub}) do
+    normalize_public_key(pub)
+  end
+
+  def normalize_public_key(bin) when is_binary(bin) do
+    with {:ok, {x, y}} <- decode_public_key(bin) do
+      {:ok, <<x::unsigned-big-256, y::unsigned-big-256>>}
+    end
+  end
+
+  def normalize_public_key(_), do: {:error, :missing_or_invalid_public_key}
+
   @impl true
   def sign(payload, opts) when is_binary(payload) do
     user_id = get_opt(opts, :user_id, @default_user_id)
@@ -245,11 +264,24 @@ defmodule ExCEP.Crypto.SM2 do
     decode_public_key(pub)
   end
 
+  defp decode_public_key(%{__struct__: ExCEP.Crypto.Cert, public_key: pub}),
+    do: decode_public_key(pub)
+
   defp decode_public_key(<<0x04, x::unsigned-big-256, y::unsigned-big-256>>),
     do: validate_curve_point(x, y)
 
   defp decode_public_key(<<x::unsigned-big-256, y::unsigned-big-256>>),
     do: validate_curve_point(x, y)
+
+  defp decode_public_key(<<prefix, x::unsigned-big-256>>)
+       when prefix in [0x02, 0x03] and x < @p do
+    rhs = mod(mod(x * x, @p) * x + @a * x + @b, @p)
+    # sm2p256v1 prime satisfies p ≡ 3 (mod 4), so sqrt(rhs) = rhs^((p + 1) / 4) mod p
+    y_cand = :crypto.mod_pow(rhs, div(@p + 1, 4), @p) |> :binary.decode_unsigned()
+    want_odd = prefix == 0x03
+    y = if (y_cand &&& 1) == 1 == want_odd, do: y_cand, else: mod(@p - y_cand, @p)
+    validate_curve_point(x, y)
+  end
 
   defp decode_public_key(_), do: {:error, :missing_or_invalid_public_key}
 

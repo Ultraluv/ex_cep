@@ -83,7 +83,7 @@ defmodule ExCEP.ExtensionsTest do
       assert {:error, :invalid_model_filename} ==
                Model.validate_filename("AABB_ABC-1122C_I_V1.00.json")
 
-      sample_path = Path.expand("../../examples/AABB_ABC-1122C_J_V1.00.json", __DIR__)
+      sample_path = Path.expand("../fixtures/AABB_ABC-1122C_J_V1.00.json", __DIR__)
       {:ok, model} = ExCEP.parse_model(sample_path)
 
       assert model.model == "AABB_ABC-1122C_J_V1.00"
@@ -188,8 +188,8 @@ defmodule ExCEP.ExtensionsTest do
     end
 
     test "parses DL/T 860 .icd file via :xmerl and verifies TS2.1 Section 9.3 ICD-JSON consistency" do
-      icd_path = Path.expand("../../examples/AABB_ABC-1122C_I_V1.00.icd", __DIR__)
-      json_path = Path.expand("../../examples/AABB_ABC-1122C_J_V1.00.json", __DIR__)
+      icd_path = Path.expand("../fixtures/AABB_ABC-1122C_I_V1.00.icd", __DIR__)
+      json_path = Path.expand("../fixtures/AABB_ABC-1122C_J_V1.00.json", __DIR__)
 
       {:ok, icd_model} = ExCEP.parse_model(icd_path)
       {:ok, json_model} = ExCEP.parse_model(json_path)
