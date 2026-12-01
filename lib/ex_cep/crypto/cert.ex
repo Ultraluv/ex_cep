@@ -508,13 +508,13 @@ defmodule ExCEP.Crypto.Cert do
 
   defp parse_pkcs8_private_key(der) do
     with {:ok, 0x30, body, <<>>} <- decode_tlv(der),
-         {:ok, [{0x02, ver_bytes}, {0x30, alg_body}, {0x04, key_octets} | _]} <- decode_tlvs(body),
-         {:ok, 0} <- decode_integer(ver_bytes),
+         {:ok, [{0x02, ver}, {0x30, alg_body}, {0x04, octets} | _]} <- decode_tlvs(body),
+         {:ok, 0} <- decode_integer(ver),
          {:ok, alg_oid, param_oid} <- parse_algorithm_identifier(alg_body),
          :ok <- validate_sm2_spki_alg(alg_oid, param_oid) do
-      case parse_sec1_private_key(key_octets) do
+      case parse_sec1_private_key(octets) do
         {:ok, _} = ok -> ok
-        {:error, _} -> normalize_private_scalar(key_octets)
+        {:error, _} -> normalize_private_scalar(octets)
       end
     else
       {:error, _} = err -> err
