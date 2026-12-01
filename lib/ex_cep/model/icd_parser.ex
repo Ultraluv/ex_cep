@@ -69,14 +69,20 @@ defmodule ExCEP.Model.IcdParser do
   # ---------------------------------------------------------------------------
 
   defp scan_xml(xml) do
-    try do
-      # :xmerl_scan expects raw UTF-8 byte list when XML declares encoding="UTF-8"
-      {doc, _rest} =
-        :xmerl_scan.string(:binary.bin_to_list(xml), quiet: true, namespace_conformant: false)
+    if String.valid?(xml) do
+      try do
+        # :xmerl_scan expects raw UTF-8 byte list when XML declares encoding="UTF-8"
+        {doc, _rest} =
+          :xmerl_scan.string(:binary.bin_to_list(xml), quiet: true, namespace_conformant: false)
 
-      {:ok, doc}
-    catch
-      :exit, reason -> {:error, {:invalid_icd_xml, reason}}
+        {:ok, doc}
+      rescue
+        e -> {:error, {:invalid_icd_xml, e}}
+      catch
+        :exit, reason -> {:error, {:invalid_icd_xml, reason}}
+      end
+    else
+      {:error, :invalid_utf8_encoding}
     end
   end
 

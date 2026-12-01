@@ -212,7 +212,7 @@ defmodule ExCEP.Crypto.Cert do
         end
 
       String.starts_with?(trimmed, "-----BEGIN ") ->
-        case :public_key.pem_decode(trimmed) do
+        case safe_pem_decode(trimmed) do
           [{:PrivateKeyInfo, der, :not_encrypted} | _] ->
             parse_pkcs8_private_key(der)
 
@@ -269,7 +269,7 @@ defmodule ExCEP.Crypto.Cert do
         end
 
       String.starts_with?(trimmed, "-----BEGIN ") ->
-        case :public_key.pem_decode(trimmed) do
+        case safe_pem_decode(trimmed) do
           [{:Certificate, der, :not_encrypted} | _] ->
             with {:ok, cert} <- parse_cert(der), do: {:ok, cert.public_key}
 
@@ -762,11 +762,21 @@ defmodule ExCEP.Crypto.Cert do
   # Minimal ASN.1 DER Codec
   # ---------------------------------------------------------------------------
 
+  defp safe_pem_decode(pem) do
+    try do
+      :public_key.pem_decode(pem)
+    rescue
+      _ -> []
+    catch
+      _, _ -> []
+    end
+  end
+
   defp maybe_decode_pem(bin, expected_types) do
     trimmed = String.trim(bin)
 
     if String.starts_with?(trimmed, "-----BEGIN ") do
-      case :public_key.pem_decode(trimmed) do
+      case safe_pem_decode(trimmed) do
         [{type, der, :not_encrypted} | _] ->
           if type in expected_types do
             {:ok, der}
