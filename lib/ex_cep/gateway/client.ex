@@ -27,6 +27,7 @@ defmodule ExCEP.Gateway.Client do
   defstruct [
     :params,
     :socket,
+    :conn_id,
     :handler_mod,
     :handler_state,
     :closed_handler,
@@ -73,7 +74,8 @@ defmodule ExCEP.Gateway.Client do
           {:ok, DataAsdu.t()} | {:error, term()}
   def request(client, %DataAsdu{} = asdu, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, 10_000)
-    GenServer.call(client, {:request, asdu, opts, timeout}, timeout + 1_000)
+    enqueued_at = System.monotonic_time()
+    GenServer.call(client, {:request, asdu, opts, timeout, enqueued_at}, timeout + 1_000)
   end
 
   # Convenience Gateway -> Cluster proactive reporting helpers
@@ -175,20 +177,47 @@ defmodule ExCEP.Gateway.Client do
 
     result =
       Telemetry.span([:ex_cep, :gateway, :connect], meta, fn ->
-        res = do_connect_and_auth(params)
-        {res, Map.put(meta, :status, if(match?({:ok, _, _, _}, res), do: :ok, else: :error))}
+        case do_connect_and_auth(params) do
+          {:ok, socket, rest_buf, master_name, stage} ->
+            stop_meta = Map.merge(meta, %{stage: stage, result: :ok, status: :ok, reason: nil})
+            {{:ok, socket, rest_buf, master_name}, stop_meta}
+
+          {:error, :tcp_connect, reason} ->
+            stop_meta =
+              Map.merge(meta, %{
+                stage: :tcp_connect,
+                result: :error,
+                status: :error,
+                reason: Telemetry.normalize_reason(reason)
+              })
+
+            {{:error, reason}, stop_meta}
+
+          {:error, :auth, reason} ->
+            stop_meta =
+              Map.merge(meta, %{
+                stage: :auth,
+                result: :error,
+                status: :error,
+                reason: Telemetry.normalize_reason(reason)
+              })
+
+            {{:error, {:auth_failed, reason}}, stop_meta}
+        end
       end)
 
     case result do
       {:ok, socket, rest_buf, master_name} ->
         :ok = Socket.setopts(socket, active: :once)
         timer = schedule_heartbeat(params.heartbeat_interval_ms)
+        conn_id = System.unique_integer([:positive, :monotonic])
 
         now = System.monotonic_time(:millisecond)
 
         new_state = %{
           state
           | socket: socket,
+            conn_id: conn_id,
             buffer: rest_buf,
             master_name: master_name,
             connected?: true,
@@ -197,6 +226,18 @@ defmodule ExCEP.Gateway.Client do
             last_activity_ms: now,
             last_rx_ms: now
         }
+
+        Telemetry.execute(
+          [:ex_cep, :gateway, :channel, :ready],
+          %{monotonic_time: System.monotonic_time()},
+          %{
+            channel: params.channel,
+            gateway_id: params.gateway_id,
+            conn_id: conn_id,
+            host: params.host,
+            port: params.port
+          }
+        )
 
         new_state = if rest_buf != <<>>, do: process_buffer(new_state), else: new_state
         {:reply, :ok, new_state}
@@ -246,7 +287,7 @@ defmodule ExCEP.Gateway.Client do
         Telemetry.execute([:ex_cep, :gateway, :report, :sent], %{}, %{
           gateway_id: state.params.gateway_id,
           channel: state.params.channel,
-          fun_name: asdu.fun_name
+          fun_name: asdu.head.fun_name
         })
 
         {:reply, :ok, touch_activity(state)}
@@ -256,19 +297,86 @@ defmodule ExCEP.Gateway.Client do
     end
   end
 
-  def handle_call({:request, _asdu, _opts, _timeout}, _from, %{connected?: false} = state) do
+  def handle_call(
+        {:request, %DataAsdu{} = asdu, _opts, _timeout, enqueued_at},
+        _from,
+        %{connected?: false} = state
+      ) do
+    {attempt_id, queue_duration} = emit_request_start(state, asdu, enqueued_at)
+
+    emit_request_stop(
+      state,
+      %{
+        attempt_id: attempt_id,
+        mid: asdu.head.mid,
+        fun_name: asdu.head.fun_name,
+        enqueued_at: enqueued_at,
+        queue_duration: queue_duration,
+        sent_at: nil
+      },
+      :send_failed,
+      reason: :not_connected
+    )
+
     {:reply, {:error, :not_connected}, state}
   end
 
-  def handle_call({:request, %DataAsdu{} = asdu, opts, timeout}, from, state) do
-    case send_data_frame(state, asdu, opts) do
-      :ok ->
-        timer_ref = Process.send_after(self(), {:req_timeout, asdu.mid}, timeout)
-        pending = Map.put(state.pending, asdu.mid, {from, timer_ref})
-        {:noreply, %{touch_activity(state) | pending: pending}}
+  def handle_call({:request, %DataAsdu{} = asdu, opts, timeout, enqueued_at}, from, state) do
+    {attempt_id, queue_duration} = emit_request_start(state, asdu, enqueued_at)
 
-      {:error, _} = err ->
-        {:reply, err, state}
+    if Map.has_key?(state.pending, asdu.head.mid) do
+      emit_request_stop(
+        state,
+        %{
+          attempt_id: attempt_id,
+          mid: asdu.head.mid,
+          fun_name: asdu.head.fun_name,
+          enqueued_at: enqueued_at,
+          queue_duration: queue_duration,
+          sent_at: nil
+        },
+        :send_failed,
+        reason: :duplicate_mid
+      )
+
+      {:reply, {:error, :duplicate_mid}, state}
+    else
+      case send_data_frame(state, asdu, opts) do
+        :ok ->
+          sent_at = System.monotonic_time()
+          timer_ref = Process.send_after(self(), {:req_timeout, asdu.head.mid}, timeout)
+
+          entry = %{
+            from: from,
+            tref: timer_ref,
+            attempt_id: attempt_id,
+            enqueued_at: enqueued_at,
+            queue_duration: queue_duration,
+            sent_at: sent_at,
+            fun_name: asdu.head.fun_name,
+            mid: asdu.head.mid
+          }
+
+          pending = Map.put(state.pending, asdu.head.mid, entry)
+          {:noreply, %{touch_activity(state) | pending: pending}}
+
+        {:error, reason} = err ->
+          emit_request_stop(
+            state,
+            %{
+              attempt_id: attempt_id,
+              mid: asdu.head.mid,
+              fun_name: asdu.head.fun_name,
+              enqueued_at: enqueued_at,
+              queue_duration: queue_duration,
+              sent_at: nil
+            },
+            :send_failed,
+            reason: Telemetry.normalize_reason(reason)
+          )
+
+          {:reply, err, state}
+      end
     end
   end
 
@@ -278,7 +386,7 @@ defmodule ExCEP.Gateway.Client do
 
   def handle_call({:pull_file, remote_path, opts, timeout}, from, state) do
     gw_id = state.params.gateway_id
-    cmd_id = Keyword.get_lazy(opts, :cmd_id, &Types.next_uint32_id/0)
+    cmd_id = to_string(Keyword.get_lazy(opts, :cmd_id, &Types.next_uint32_id/0))
     asdu = Common.file_get(gw_id, remote_path, cmd_id: cmd_id)
 
     case send_data_frame(state, asdu, opts) do
@@ -303,13 +411,13 @@ defmodule ExCEP.Gateway.Client do
   end
 
   @impl true
-  def handle_info({tag, _sock, data}, %{connected?: true} = state) when tag in [:tcp, :ssl] do
+  def handle_info({tag, sock, data}, %{connected?: true, socket: {_kind, sock}} = state)
+      when tag in [:tcp, :ssl] do
     now = System.monotonic_time(:millisecond)
 
     state = %{
       state
-      | last_activity_ms: now,
-        last_rx_ms: now,
+      | last_rx_ms: now,
         buffer: <<state.buffer::binary, data::binary>>
     }
 
@@ -322,11 +430,13 @@ defmodule ExCEP.Gateway.Client do
     {:noreply, state}
   end
 
-  def handle_info({tag, _sock}, state) when tag in [:tcp_closed, :ssl_closed] do
+  def handle_info({tag, sock}, %{socket: {_kind, sock}} = state)
+      when tag in [:tcp_closed, :ssl_closed] do
     {:noreply, teardown(state, :closed, true)}
   end
 
-  def handle_info({tag, _sock, reason}, state) when tag in [:tcp_error, :ssl_error] do
+  def handle_info({tag, sock, reason}, %{socket: {_kind, sock}} = state)
+      when tag in [:tcp_error, :ssl_error] do
     {:noreply, teardown(state, {:socket_error, reason}, true)}
   end
 
@@ -338,9 +448,15 @@ defmodule ExCEP.Gateway.Client do
     state =
       cond do
         rx_idle_ms >= state.params.heartbeat_timeout_ms ->
+          Telemetry.execute([:ex_cep, :heartbeat, :timeout], %{rx_idle_ms: rx_idle_ms}, %{
+            role: :gateway,
+            gateway_id: state.params.gateway_id,
+            channel: state.params.channel
+          })
+
           teardown(state, :heartbeat_timeout, true)
 
-        idle_ms >= state.params.heartbeat_interval_ms ->
+        idle_ms >= max(state.params.heartbeat_interval_ms - 100, 0) ->
           asdu = Common.health(state.params.gateway_id)
 
           case send_data_frame(state, asdu, []) do
@@ -375,7 +491,8 @@ defmodule ExCEP.Gateway.Client do
       {nil, _} ->
         {:noreply, state}
 
-      {{from, _tref}, pending} ->
+      {%{from: from} = entry, pending} ->
+        emit_request_stop(state, entry, :timeout, reason: :timeout)
         GenServer.reply(from, {:error, :timeout})
         {:noreply, %{state | pending: pending}}
     end
@@ -405,23 +522,26 @@ defmodule ExCEP.Gateway.Client do
   # ---------------------------------------------------------------------------
 
   defp do_connect_and_auth(%ConnectionParams{} = params) do
-    with {:ok, socket} <-
-           Socket.connect(params.host, params.port,
-             connect_timeout_ms: params.connect_timeout_ms,
-             tls_options: params.tls_options
-           ) do
-      if params.require_auth do
-        case perform_auth_handshake(socket, params) do
-          {:ok, rest, master_name} ->
-            {:ok, socket, rest, master_name}
+    case Socket.connect(params.host, params.port,
+           connect_timeout_ms: params.connect_timeout_ms,
+           tls_options: params.tls_options
+         ) do
+      {:ok, socket} ->
+        if params.require_auth do
+          case perform_auth_handshake(socket, params) do
+            {:ok, rest, master_name} ->
+              {:ok, socket, rest, master_name, :auth}
 
-          {:error, reason} ->
-            Socket.close(socket)
-            {:error, {:auth_failed, reason}}
+            {:error, reason} ->
+              Socket.close(socket)
+              {:error, :auth, reason}
+          end
+        else
+          {:ok, socket, <<>>, nil, :tcp_connect}
         end
-      else
-        {:ok, socket, <<>>, nil}
-      end
+
+      {:error, reason} ->
+        {:error, :tcp_connect, reason}
     end
   end
 
@@ -490,12 +610,26 @@ defmodule ExCEP.Gateway.Client do
       verify_signature: state.params.signer != nil
     ]
 
-    case Frame.decode_stream(state.buffer, decode_opts) do
-      {:ok, frames, rest} ->
-        state = %{state | buffer: rest}
-        Enum.reduce(frames, state, &handle_incoming_frame/2)
+    drain_frames(state, decode_opts)
+  end
 
-      {:error, reason, _rest} ->
+  defp drain_frames(state, decode_opts) do
+    case Frame.decode_next(state.buffer, decode_opts) do
+      {:ok, frame, rest} ->
+        state = handle_incoming_frame(frame, %{state | buffer: rest})
+        drain_frames(state, decode_opts)
+
+      {:more, rest} ->
+        %{state | buffer: rest}
+
+      {:error, reason} ->
+        Telemetry.execute([:ex_cep, :frame, :decode_error], %{}, %{
+          role: :gateway,
+          gateway_id: state.params.gateway_id,
+          channel: state.params.channel,
+          reason: reason
+        })
+
         Logger.warning("[ExCEP.Gateway.Client] Frame decode error: #{inspect(reason)}")
         teardown(state, {:frame_error, reason}, true)
     end
@@ -506,11 +640,12 @@ defmodule ExCEP.Gateway.Client do
       gateway_id: frame.gateway_id,
       channel: state.params.channel,
       compressed?: frame.compressed?,
-      signed?: frame.signed?
+      signed?: frame.signed?,
+      raw: Frame.raw_wire(frame)
     })
 
     case DataAsdu.decode(json) do
-      {:ok, %DataAsdu{fun_name: "Health"}} ->
+      {:ok, %DataAsdu{head: %{fun_name: "Health"}}} ->
         Telemetry.execute([:ex_cep, :gateway, :heartbeat, :received], %{}, %{
           gateway_id: state.params.gateway_id,
           channel: state.params.channel
@@ -518,10 +653,10 @@ defmodule ExCEP.Gateway.Client do
 
         state
 
-      {:ok, %DataAsdu{fun_name: "FileGetResp"} = asdu} ->
+      {:ok, %DataAsdu{head: %{fun_name: "FileGetResp"}} = asdu} ->
         handle_file_get_resp(asdu, state)
 
-      {:ok, %DataAsdu{fun_name: "FileDataTrans"} = asdu} ->
+      {:ok, %DataAsdu{head: %{fun_name: "FileDataTrans"}} = asdu} ->
         cmd_id = to_string(Map.get(asdu.data, "CmdId", ""))
 
         if Map.has_key?(state.active_pulls, cmd_id) do
@@ -530,23 +665,47 @@ defmodule ExCEP.Gateway.Client do
           dispatch_to_handler(asdu, state)
         end
 
-      {:ok, %DataAsdu{mid: mid} = asdu} ->
+      {:ok, %DataAsdu{head: %{mid: mid}} = asdu} ->
         case Map.pop(state.pending, mid) do
-          {{from, tref}, pending} ->
+          {%{from: from, tref: tref} = entry, pending} ->
             Process.cancel_timer(tref)
+            {result, business_code} = classify_business_response(asdu)
+
+            emit_request_stop(state, entry, result, business_code: business_code)
+
             GenServer.reply(from, {:ok, asdu})
             %{state | pending: pending}
 
           {nil, _} ->
-            if state.params.sign_control and state.params.signer != nil and
-                 DataAsdu.requires_signature?(asdu.fun_name) and not frame.signed? do
-              Logger.warning(
-                "[ExCEP.Gateway.Client] Rejected unsigned control command: #{asdu.fun_name}"
-              )
+            if response_asdu?(asdu) do
+              Telemetry.execute([:ex_cep, :gateway, :response, :unmatched], %{}, %{
+                mid: mid,
+                fun_name: asdu.head.fun_name,
+                channel: state.params.channel,
+                gateway_id: state.params.gateway_id,
+                conn_id: state.conn_id
+              })
 
               state
             else
-              dispatch_to_handler(asdu, state)
+              if state.params.sign_control and state.params.signer != nil and
+                   DataAsdu.requires_signature?(asdu.head.fun_name) and not frame.signed? do
+                Telemetry.execute([:ex_cep, :security, :rejected], %{}, %{
+                  role: :gateway,
+                  gateway_id: state.params.gateway_id,
+                  channel: state.params.channel,
+                  fun_name: asdu.head.fun_name,
+                  reason: :unsigned_control_command
+                })
+
+                Logger.warning(
+                  "[ExCEP.Gateway.Client] Rejected unsigned control command: #{asdu.head.fun_name}"
+                )
+
+                state
+              else
+                dispatch_to_handler(asdu, state)
+              end
             end
         end
 
@@ -643,8 +802,15 @@ defmodule ExCEP.Gateway.Client do
     if state.heartbeat_timer, do: Process.cancel_timer(state.heartbeat_timer)
     if state.socket, do: Socket.close(state.socket)
 
-    Enum.each(state.pending, fn {_mid, {from, tref}} ->
+    dropped_pending_count = map_size(state.pending)
+    dropped_pulls_count = map_size(state.active_pulls)
+    normalized_reason = Telemetry.normalize_reason(reason)
+
+    Enum.each(state.pending, fn {_mid, %{from: from, tref: tref} = entry} ->
       Process.cancel_timer(tref)
+
+      emit_request_stop(state, entry, :disconnected, reason: normalized_reason)
+
       GenServer.reply(from, {:error, reason})
     end)
 
@@ -653,10 +819,27 @@ defmodule ExCEP.Gateway.Client do
       GenServer.reply(from, {:error, reason})
     end)
 
+    if state.connected? do
+      Telemetry.execute(
+        [:ex_cep, :gateway, :channel, :closed],
+        %{
+          dropped_pending_count: dropped_pending_count,
+          dropped_pulls_count: dropped_pulls_count
+        },
+        %{
+          channel: state.params.channel,
+          gateway_id: state.params.gateway_id,
+          conn_id: state.conn_id,
+          reason: normalized_reason
+        }
+      )
+    end
+
     if notify? and state.connected? do
       Telemetry.execute([:ex_cep, :gateway, :connection, :closed], %{}, %{
         gateway_id: state.params.gateway_id,
         channel: state.params.channel,
+        conn_id: state.conn_id,
         reason: reason
       })
 
@@ -666,6 +849,7 @@ defmodule ExCEP.Gateway.Client do
     %{
       state
       | socket: nil,
+        conn_id: nil,
         buffer: <<>>,
         pending: %{},
         active_pulls: %{},
@@ -686,4 +870,124 @@ defmodule ExCEP.Gateway.Client do
   defp touch_activity(state) do
     %{state | last_activity_ms: System.monotonic_time(:millisecond)}
   end
+
+  defp emit_request_start(state, %DataAsdu{head: head}, enqueued_at) do
+    handle_start = System.monotonic_time()
+    queue_duration = max(handle_start - enqueued_at, 0)
+    attempt_id = System.unique_integer([:positive, :monotonic])
+
+    Telemetry.execute(
+      [:ex_cep, :gateway, :request, :start],
+      %{
+        monotonic_time: handle_start,
+        system_time: System.system_time(),
+        queue_duration: queue_duration
+      },
+      %{
+        attempt_id: attempt_id,
+        mid: head.mid,
+        fun_name: head.fun_name,
+        channel: state.params.channel,
+        gateway_id: state.params.gateway_id,
+        conn_id: state.conn_id
+      }
+    )
+
+    {attempt_id, queue_duration}
+  end
+
+  defp emit_request_stop(state, entry, result, extra_opts) do
+    stop_time = System.monotonic_time()
+    duration = max(stop_time - entry.enqueued_at, 0)
+
+    response_duration =
+      if is_integer(entry.sent_at), do: max(stop_time - entry.sent_at, 0), else: 0
+
+    meta =
+      %{
+        attempt_id: entry.attempt_id,
+        mid: entry.mid,
+        fun_name: entry.fun_name,
+        channel: state.params.channel,
+        gateway_id: state.params.gateway_id,
+        conn_id: state.conn_id,
+        result: result,
+        status: if(result == :ok, do: :ok, else: :error)
+      }
+      |> maybe_put_meta(:business_code, Keyword.get(extra_opts, :business_code))
+      |> maybe_put_meta(:reason, Keyword.get(extra_opts, :reason))
+
+    Telemetry.execute(
+      [:ex_cep, :gateway, :request, :stop],
+      %{
+        duration: duration,
+        queue_duration: entry.queue_duration,
+        response_duration: response_duration,
+        monotonic_time: stop_time
+      },
+      meta
+    )
+  end
+
+  defp response_asdu?(%DataAsdu{head: %{cot: cot, fun_name: fun_name}}) do
+    cot in [:response, :confirm] or String.ends_with?(fun_name, "Resp")
+  end
+
+  defp maybe_put_meta(meta, _key, nil), do: meta
+  defp maybe_put_meta(meta, key, val), do: Map.put(meta, key, val)
+
+  defp classify_business_response(%DataAsdu{data: data}) when is_map(data) do
+    cond do
+      Map.has_key?(data, "Status") ->
+        classify_status_map(data)
+
+      is_list(data["Devices"]) ->
+        classify_status_list(data["Devices"])
+
+      is_list(data["Subs"]) ->
+        classify_status_list(data["Subs"])
+
+      is_list(data["Models"]) ->
+        classify_status_list(data["Models"])
+
+      present_code?(data["ErrorCode"]) ->
+        {:business_rejected, to_string(data["ErrorCode"])}
+
+      true ->
+        {:ok, nil}
+    end
+  end
+
+  defp classify_status_map(map) do
+    status = to_string(Map.get(map, "Status", "0"))
+
+    if status == "0" do
+      {:ok, "0"}
+    else
+      code =
+        case Map.get(map, "ErrorCode") do
+          c when is_binary(c) and c != "" -> c
+          c when is_integer(c) -> Integer.to_string(c)
+          _ -> status
+        end
+
+      {:business_rejected, code}
+    end
+  end
+
+  defp classify_status_list(items) do
+    status_items = Enum.filter(items, &(is_map(&1) and Map.has_key?(&1, "Status")))
+
+    case Enum.find(status_items, &(to_string(Map.get(&1, "Status")) != "0")) do
+      nil ->
+        if status_items == [], do: {:ok, nil}, else: {:ok, "0"}
+
+      rejected ->
+        classify_status_map(rejected)
+    end
+  end
+
+  defp present_code?(c) when is_binary(c) and c != "" and c != "0", do: true
+  defp present_code?(c) when is_integer(c) and c != 0, do: true
+  defp present_code?(_), do: false
 end

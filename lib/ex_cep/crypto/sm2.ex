@@ -40,9 +40,9 @@ defmodule ExCEP.Crypto.SM2 do
     {<<px::unsigned-big-256, py::unsigned-big-256>>, <<d::unsigned-big-256>>}
   end
 
-  @doc "Derives the 64-byte raw public key from a 32-byte private key."
+  @doc "Derives the 64-byte raw public key from a 32-byte private key (`1 <= d <= n - 2`)."
   @spec public_key_from_private(<<_::256>>) :: <<_::512>>
-  def public_key_from_private(<<d::unsigned-big-256>>) when d >= 1 and d < @n do
+  def public_key_from_private(<<d::unsigned-big-256>>) when d >= 1 and d < @n - 1 do
     {px, py} = scalar_mul(d, {@gx, @gy})
     <<px::unsigned-big-256, py::unsigned-big-256>>
   end
@@ -140,9 +140,15 @@ defmodule ExCEP.Crypto.SM2 do
     ])
   end
 
+  # Unbiased rejection sampling in [1, n - 2] per GB/T 32918.2-2016
   defp random_scalar do
     <<k::unsigned-big-256>> = :crypto.strong_rand_bytes(32)
-    rem(k, @n - 1) + 1
+
+    if k >= 1 and k < @n - 1 do
+      k
+    else
+      random_scalar()
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -247,7 +253,7 @@ defmodule ExCEP.Crypto.SM2 do
 
   defp fetch_private_key(opts) do
     case get_opt(opts, :private_key, nil) do
-      <<d::unsigned-big-256>> when d >= 1 and d < @n -> {:ok, d}
+      <<d::unsigned-big-256>> when d >= 1 and d < @n - 1 -> {:ok, d}
       _ -> {:error, :missing_or_invalid_private_key}
     end
   end

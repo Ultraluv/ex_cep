@@ -60,6 +60,16 @@ defmodule ExCEP.Codec.Frame do
   @spec sync_bytes() :: <<_::32>>
   def sync_bytes, do: @sync
 
+  @doc "Reconstructs the exact raw wire bytes of a decoded `%Frame{}` (header + wire ASDU + optional 64B signature)."
+  @spec raw_wire(t()) :: binary() | nil
+  def raw_wire(%__MODULE__{raw_signed_data: nil}), do: nil
+
+  def raw_wire(%__MODULE__{raw_signed_data: body, signed?: true, signature: sig})
+      when is_binary(sig),
+      do: <<body::binary, sig::binary>>
+
+  def raw_wire(%__MODULE__{raw_signed_data: body}), do: body
+
   @doc """
   Encodes a `%Frame{}` into wire binary.
 
@@ -176,7 +186,8 @@ defmodule ExCEP.Codec.Frame do
       signed_data = <<header::binary, wire_asdu::binary>>
       signature = if signed?, do: sig_bin, else: nil
 
-      with :ok <- maybe_verify_signature(signed?, signed_data, signature, opts),
+      with :ok <- check_cipher_authentication(signed?, opts),
+           :ok <- maybe_verify_signature(signed?, signed_data, signature, opts),
            {:ok, plain_asdu} <- maybe_decrypt(wire_asdu, Keyword.get(opts, :cipher)),
            {:ok, asdu} <- maybe_decompress(plain_asdu, compressed?),
            {:ok, gateway_id} <- decode_gateway_id(gw_bin) do
@@ -248,13 +259,13 @@ defmodule ExCEP.Codec.Frame do
   defp encode_gateway_id(_), do: {:error, :invalid_gateway_id}
 
   defp decode_gateway_id(<<gw_bin::binary-size(24)>>) do
-    id =
-      case :binary.split(gw_bin, <<0>>) do
-        [head | _] -> head
-        [] -> ""
-      end
+    case :binary.split(gw_bin, <<0>>) do
+      [head, _rest] when byte_size(head) >= 1 and byte_size(head) <= @max_gateway_id_len ->
+        {:ok, head}
 
-    {:ok, id}
+      _ ->
+        {:error, :invalid_gateway_id}
+    end
   end
 
   defp validate_asdu_len(bin) when byte_size(bin) <= @max_asdu_size, do: :ok
@@ -310,7 +321,7 @@ defmodule ExCEP.Codec.Frame do
 
     try do
       :ok = :zlib.inflateInit(z, window_bits)
-      collect_inflated(z, :zlib.safeInflate(z, data), [], 0, max_bytes)
+      collect_inflated(z, :zlib.safeInflate(z, data), [], 0, max_bytes, true)
     rescue
       _ -> {:error, :decompression_failed}
     after
@@ -318,17 +329,23 @@ defmodule ExCEP.Codec.Frame do
     end
   end
 
-  defp collect_inflated(z, {:continue, chunk}, acc, total, max_bytes) do
-    new_total = total + IO.iodata_length(chunk)
+  defp collect_inflated(z, {:continue, chunk}, acc, total, max_bytes, first_step?) do
+    chunk_len = IO.iodata_length(chunk)
+    new_total = total + chunk_len
 
-    if new_total > max_bytes do
-      {:error, :decompressed_too_large}
-    else
-      collect_inflated(z, :zlib.safeInflate(z, []), [chunk | acc], new_total, max_bytes)
+    cond do
+      new_total > max_bytes ->
+        {:error, :decompressed_too_large}
+
+      not first_step? and chunk_len == 0 ->
+        {:error, :truncated_compressed_data}
+
+      true ->
+        collect_inflated(z, :zlib.safeInflate(z, []), [chunk | acc], new_total, max_bytes, false)
     end
   end
 
-  defp collect_inflated(z, {:finished, chunk}, acc, total, max_bytes) do
+  defp collect_inflated(z, {:finished, chunk}, acc, total, max_bytes, _first_step?) do
     new_total = total + IO.iodata_length(chunk)
 
     if new_total > max_bytes do
@@ -339,9 +356,23 @@ defmodule ExCEP.Codec.Frame do
     end
   end
 
+  defp collect_inflated(_z, _other, _acc, _total, _max_bytes, _first_step?) do
+    {:error, :decompression_failed}
+  end
+
   defp resolve_signature(<<sig::binary-size(64)>>, _body, _signer), do: {:ok, sig}
   defp resolve_signature(nil, body, signer), do: Signer.sign(signer, body)
   defp resolve_signature(_, _body, _signer), do: {:error, :invalid_signature_length}
+
+  defp check_cipher_authentication(false, opts) do
+    if Keyword.get(opts, :cipher) != nil and Keyword.get(opts, :signer) != nil do
+      {:error, :unsigned_encrypted_frame}
+    else
+      :ok
+    end
+  end
+
+  defp check_cipher_authentication(true, _opts), do: :ok
 
   defp maybe_verify_signature(false, _data, _sig, _opts), do: :ok
 

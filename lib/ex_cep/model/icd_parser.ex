@@ -69,20 +69,33 @@ defmodule ExCEP.Model.IcdParser do
   # ---------------------------------------------------------------------------
 
   defp scan_xml(xml) do
-    if String.valid?(xml) do
-      try do
-        # :xmerl_scan expects raw UTF-8 byte list when XML declares encoding="UTF-8"
-        {doc, _rest} =
-          :xmerl_scan.string(:binary.bin_to_list(xml), quiet: true, namespace_conformant: false)
+    cond do
+      not String.valid?(xml) ->
+        {:error, :invalid_utf8_encoding}
 
-        {:ok, doc}
-      rescue
-        e -> {:error, {:invalid_icd_xml, e}}
-      catch
-        :exit, reason -> {:error, {:invalid_icd_xml, reason}}
-      end
-    else
-      {:error, :invalid_utf8_encoding}
+      Regex.match?(~r/<!\s*(DOCTYPE|ENTITY)\b/i, xml) ->
+        {:error, :xxe_not_allowed}
+
+      true ->
+        try do
+          # :xmerl_scan expects raw UTF-8 byte list when XML declares encoding="UTF-8".
+          # Disallow all external DTD/entity fetches to prevent XXE/SSRF.
+          fetch_fun = fn _dt, _state -> throw(:xxe_not_allowed) end
+
+          {doc, _rest} =
+            :xmerl_scan.string(:binary.bin_to_list(xml),
+              quiet: true,
+              namespace_conformant: false,
+              fetch_fun: fetch_fun
+            )
+
+          {:ok, doc}
+        rescue
+          e -> {:error, {:invalid_icd_xml, e}}
+        catch
+          :throw, :xxe_not_allowed -> {:error, :xxe_not_allowed}
+          :exit, reason -> {:error, {:invalid_icd_xml, reason}}
+        end
     end
   end
 
@@ -259,11 +272,13 @@ defmodule ExCEP.Model.IcdParser do
   end
 
   defp child_elements(el, tag_name) do
+    expected = Atom.to_string(tag_name)
+
     el
     |> xmlElement(:content)
     |> Enum.filter(fn
       child when Record.is_record(child, :xmlElement) ->
-        local_name(xmlElement(child, :name)) == tag_name
+        local_name_str(xmlElement(child, :name)) == expected
 
       _ ->
         false
@@ -271,12 +286,14 @@ defmodule ExCEP.Model.IcdParser do
   end
 
   defp descendant_elements(el, tag_name) do
+    expected = Atom.to_string(tag_name)
+
     children =
       el
       |> xmlElement(:content)
       |> Enum.filter(&Record.is_record(&1, :xmlElement))
 
-    direct = Enum.filter(children, fn c -> local_name(xmlElement(c, :name)) == tag_name end)
+    direct = Enum.filter(children, fn c -> local_name_str(xmlElement(c, :name)) == expected end)
     nested = Enum.flat_map(children, &descendant_elements(&1, tag_name))
     direct ++ nested
   end
@@ -288,12 +305,7 @@ defmodule ExCEP.Model.IcdParser do
     end
   end
 
-  defp local_name(atom) when is_atom(atom) do
-    str = Atom.to_string(atom)
-
-    case String.split(str, ":") do
-      [_ns, local] -> String.to_atom(local)
-      [local] -> String.to_atom(local)
-    end
+  defp local_name_str(atom) when is_atom(atom) do
+    atom |> Atom.to_string() |> String.split(":") |> List.last()
   end
 end

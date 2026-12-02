@@ -58,7 +58,7 @@ defmodule ExCEP.Cluster.Server do
           :ok | {:error, term()}
   def send_asdu(server, gateway_id, %DataAsdu{} = asdu, opts \\ []) do
     with {:ok, session} <- get_session(server, gateway_id) do
-      Session.send_asdu(session, asdu, opts)
+      safe_session_call(fn -> Session.send_asdu(session, asdu, opts) end)
     end
   end
 
@@ -66,12 +66,12 @@ defmodule ExCEP.Cluster.Server do
   @spec request(GenServer.server(), String.t(), DataAsdu.t(), keyword()) ::
           {:ok, DataAsdu.t()} | {:error, term()}
   def request(server, gateway_id, %DataAsdu{} = asdu, opts \\ []) do
-    meta = %{gateway_id: gateway_id, fun_name: asdu.fun_name, mid: asdu.mid}
+    meta = %{gateway_id: gateway_id, fun_name: asdu.head.fun_name, mid: asdu.head.mid}
 
     Telemetry.span([:ex_cep, :cluster, :request], meta, fn ->
       res =
         with {:ok, session} <- get_session(server, gateway_id) do
-          Session.request(session, asdu, opts)
+          safe_session_call(fn -> Session.request(session, asdu, opts) end)
         end
 
       {res, Map.put(meta, :status, if(match?({:ok, _}, res), do: :ok, else: :error))}
@@ -83,8 +83,14 @@ defmodule ExCEP.Cluster.Server do
           {:ok, binary()} | {:error, term()}
   def pull_file(server, gateway_id, remote_path, opts \\ []) do
     with {:ok, session} <- get_session(server, gateway_id) do
-      Session.pull_file(session, remote_path, opts)
+      safe_session_call(fn -> Session.pull_file(session, remote_path, opts) end)
     end
+  end
+
+  defp safe_session_call(fun) do
+    fun.()
+  catch
+    :exit, _ -> {:error, :session_closed}
   end
 
   @doc "Pushes a binary file to a connected Gateway using Section 6.2.2 (`FileSend` + `FileDataTrans`)."
@@ -176,6 +182,8 @@ defmodule ExCEP.Cluster.Server do
   def handle_call(:port, _from, state), do: {:reply, state.port, state}
   def handle_call(:list_gateways, _from, state), do: {:reply, Map.keys(state.sessions), state}
 
+  def handle_call(:session_count, _from, state), do: {:reply, map_size(state.sessions), state}
+
   def handle_call({:get_session, gw_id}, _from, state) do
     case Map.get(state.sessions, gw_id) do
       nil -> {:reply, {:error, :not_connected}, state}
@@ -187,10 +195,16 @@ defmodule ExCEP.Cluster.Server do
   def handle_info({:session_authenticated, pid, gw_id, _channel}, state) do
     Process.monitor(pid)
 
-    # Close stale session if the same gateway_id reconnects before old TCP session expires
+    # Close stale session asynchronously so a busy old session cannot block the Server
     case Map.get(state.sessions, gw_id) do
       old_pid when is_pid(old_pid) and old_pid != pid ->
-        if Process.alive?(old_pid), do: Session.close(old_pid)
+        spawn(fn ->
+          try do
+            if Process.alive?(old_pid), do: Session.close(old_pid)
+          catch
+            :exit, _ -> :ok
+          end
+        end)
 
       _ ->
         :ok
@@ -245,21 +259,38 @@ defmodule ExCEP.Cluster.Server do
   defp accept_loop(listen_socket, server_pid, session_opts) do
     case Socket.accept(listen_socket) do
       {:ok, client_socket} ->
-        # Start session unlinked so a single bad/crashing client cannot bring down the server
-        case Session.start([socket: client_socket] ++ session_opts) do
-          {:ok, session_pid} ->
-            case Socket.controlling_process(client_socket, session_pid) do
-              :ok ->
-                send(session_pid, :socket_ready)
+        max_conns = Keyword.get(session_opts, :max_connections, Config.get(:max_connections))
 
-              {:error, _reason} ->
-                Socket.close(client_socket)
-                Session.close(session_pid)
-            end
+        current_conns =
+          try do
+            GenServer.call(server_pid, :session_count, 5_000)
+          catch
+            :exit, _ -> max_conns
+          end
 
-          {:error, reason} ->
-            Logger.warning("[ExCEP.Cluster.Server] Failed to start session: #{inspect(reason)}")
-            Socket.close(client_socket)
+        if current_conns >= max_conns do
+          Logger.warning(
+            "[ExCEP.Cluster.Server] Rejected connection: max_connections (#{max_conns}) reached"
+          )
+
+          Socket.close(client_socket)
+        else
+          # Start session unlinked so a single bad/crashing client cannot bring down the server
+          case Session.start([socket: client_socket] ++ session_opts) do
+            {:ok, session_pid} ->
+              case Socket.controlling_process(client_socket, session_pid) do
+                :ok ->
+                  send(session_pid, :socket_ready)
+
+                {:error, _reason} ->
+                  Socket.close(client_socket)
+                  Session.close(session_pid)
+              end
+
+            {:error, reason} ->
+              Logger.warning("[ExCEP.Cluster.Server] Failed to start session: #{inspect(reason)}")
+              Socket.close(client_socket)
+          end
         end
 
         accept_loop(listen_socket, server_pid, session_opts)

@@ -65,7 +65,7 @@ defmodule ExCEP.ExtensionsTest do
 
       Process.sleep(50)
 
-      {:ok, %DataAsdu{fun_name: "CtrlCmdResp", data: %{"Status" => "0"}}} =
+      {:ok, %DataAsdu{head: %{fun_name: "CtrlCmdResp"}, data: %{"Status" => "0"}}} =
         ControlClient.sbo_control(server, "GW-SM4-01", "INV-1", "CB1", :yk, "1")
 
       :ok = ExCEP.disconnect(gw)
@@ -284,6 +284,288 @@ defmodule ExCEP.ExtensionsTest do
 
       Supervisor.stop(cli_sup)
       Supervisor.stop(srv_sup)
+    end
+  end
+
+  describe "ExCEP top-level complete facade delegates" do
+    test "exposes all management, business, reporting, dual-channel, and catalog APIs on ExCEP" do
+      {:ok, mgmt} = ExCEP.start_server(channel: :management, port: 0)
+      {:ok, biz} = ExCEP.start_server(channel: :business, port: 0)
+
+      {:ok, dual} =
+        ExCEP.connect_dual(
+          host: "127.0.0.1",
+          management_port: ExCEP.server_port(mgmt),
+          business_port: ExCEP.server_port(biz),
+          gateway_id: "GW-FACADE-01",
+          handler_opts: [
+            gateway_id: "GW-FACADE-01",
+            containers: %{"c1" => %{"Container" => "c1", "State" => "running"}},
+            files: %{"/var/log/dev.tar.gz" => "log-bytes", "/tmp/gw.bin" => "gw-file"},
+            log_files: %{:device => "/var/log/dev.tar.gz"}
+          ]
+        )
+
+      Process.sleep(50)
+      assert {:ok, _} = ExCEP.get_session(mgmt, "GW-FACADE-01")
+      assert ExCEP.connected?(ExCEP.dual_business(dual))
+
+      # Management APIs directly on ExCEP
+      assert {:ok, %{head: %{fun_name: "DeviceConfigResp"}}} =
+               ExCEP.device_config(mgmt, "GW-FACADE-01", %{"DevName" => "GW-X", "CpuLmt" => "90"})
+
+      assert {:ok,
+              %{
+                head: %{fun_name: "DeviceInfoResp"},
+                data: %{"Dev" => %{"DevName" => "GW-X"}, "Cpu" => %{"CpuLmt" => "90"}}
+              }} = ExCEP.device_info(mgmt, "GW-FACADE-01")
+
+      assert {:ok, %{head: %{fun_name: "DeviceCtrlResp"}}} =
+               ExCEP.device_control(mgmt, "GW-FACADE-01", "reboot")
+
+      assert {:ok, %{head: %{fun_name: "ConStatusResp"}}} =
+               ExCEP.container_status(mgmt, "GW-FACADE-01", "c1")
+
+      assert {:ok, %{head: %{fun_name: "ConStopResp"}}} =
+               ExCEP.container_stop(mgmt, "GW-FACADE-01", "c1")
+
+      assert {:ok, %{head: %{fun_name: "ConStartResp"}}} =
+               ExCEP.container_start(mgmt, "GW-FACADE-01", "c1")
+
+      assert {:ok, %{head: %{fun_name: "DeviceGetLogResp"}, data: %{"Status" => "0"}}} =
+               ExCEP.device_get_log(mgmt, "GW-FACADE-01")
+
+      # Business APIs directly on ExCEP
+      assert {:ok, %{head: %{fun_name: "GetTopoFileResp"}}} =
+               ExCEP.get_topo_files(biz, "GW-FACADE-01")
+
+      assert {:ok, %{head: %{fun_name: "GetMessageResp"}}} =
+               ExCEP.get_message_files(
+                 biz,
+                 "GW-FACADE-01",
+                 "2026-01-01 00:00:00",
+                 "2026-12-31 23:59:59",
+                 10
+               )
+
+      assert {:ok, %{head: %{fun_name: "GetHisDataResp"}}} =
+               ExCEP.get_history(biz, "GW-FACADE-01", [])
+
+      assert {:ok, %{head: %{fun_name: "ParaSetResp"}}} =
+               ExCEP.preset_parameters(biz, "GW-FACADE-01", "DEV-1", "99", [%{"P1" => "10"}])
+
+      assert {:ok, %{head: %{fun_name: "ParaCancelResp"}}} =
+               ExCEP.cancel_parameters(biz, "GW-FACADE-01", "DEV-1", "99")
+
+      # Gateway proactive reporting & heartbeat directly on ExCEP
+      mgmt_cli = ExCEP.dual_management(dual)
+      biz_cli = ExCEP.dual_business(dual)
+      assert :ok = ExCEP.send_heartbeat(biz_cli)
+      assert :ok = ExCEP.report_sys_alarm(mgmt_cli, "GW-FACADE-01", "1001", "test")
+
+      assert {:ok, %{head: %{fun_name: "DataSpontResp"}}} =
+               ExCEP.report_data_spont(biz_cli, "GW-FACADE-01", [
+                 %{"DeviceId" => "DEV-1", "TransCot" => "spontaneous", "Services" => []}
+               ])
+
+      assert {:ok, "gw-file"} = ExCEP.pull_file(biz, "GW-FACADE-01", "/tmp/gw.bin")
+
+      # Catalog facade
+      assert length(ExCEP.list_domains()) == 5
+      assert length(ExCEP.list_standard_devices()) == 26
+      assert length(ExCEP.list_logical_nodes()) == 168
+      assert ExCEP.search_dos("并网点") != []
+
+      :ok = ExCEP.disconnect_dual(dual)
+      :ok = ExCEP.stop_server(biz)
+      :ok = ExCEP.stop_server(mgmt)
+    end
+  end
+
+  describe "ExCEP.Telemetry completeness" do
+    test "emits gateway.request span, security.rejected, raw frame bytes, and valid metric_specs" do
+      test_pid = self()
+      handler_id = "test-telemetry-#{System.unique_integer([:positive])}"
+
+      :telemetry.attach_many(
+        handler_id,
+        [
+          [:ex_cep, :gateway, :request, :stop],
+          [:ex_cep, :security, :rejected],
+          [:ex_cep, :frame, :sent],
+          [:ex_cep, :frame, :received]
+        ],
+        fn event, meas, meta, _ -> send(test_pid, {:tel, event, meas, meta}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      {c_pub, c_priv} = SM2.generate_keypair()
+      {g_pub, g_priv} = SM2.generate_keypair()
+
+      {:ok, biz} =
+        ExCEP.start_server(
+          channel: :business,
+          port: 0,
+          signer: {SM2, private_key: c_priv, peer_public_key: g_pub}
+        )
+
+      {:ok, gw} =
+        ExCEP.connect("127.0.0.1", ExCEP.server_port(biz),
+          channel: :business,
+          gateway_id: "GW-TEL-01",
+          signer: {SM2, private_key: g_priv, peer_public_key: c_pub}
+        )
+
+      Process.sleep(50)
+
+      # 1. Gateway -> Cluster request emits [:ex_cep, :gateway, :request, :stop]
+      assert {:ok, _} =
+               ExCEP.report_dev_add(gw, "GW-TEL-01", [
+                 %{"DeviceId" => "D1", "DeviceDesc" => "Inv", "Model" => "M1"}
+               ])
+
+      assert_receive {:tel, [:ex_cep, :gateway, :request, :stop], %{duration: dur},
+                      %{fun_name: "DevAdd", status: :ok}}
+                     when is_integer(dur) and dur >= 0
+
+      # Raw wire bytes start with 0xEB 0x90 0xEB 0x90
+      assert_receive {:tel, [:ex_cep, :frame, :sent], %{bytes: _},
+                      %{raw: <<0xEB, 0x90, 0xEB, 0x90, _::binary>>}}
+
+      assert_receive {:tel, [:ex_cep, :frame, :received], %{bytes: _},
+                      %{raw: <<0xEB, 0x90, 0xEB, 0x90, _::binary>>}}
+
+      # 2. Unsigned CtrlCmd triggers [:ex_cep, :security, :rejected]
+      raw_ctrl =
+        ExCEP.Codec.Services.Business.ctrl_cmd("GW-TEL-01", "D1", "CB1", :yk_direct, "1")
+
+      assert {:error, :timeout} =
+               ExCEP.cluster_request(biz, "GW-TEL-01", raw_ctrl, signed?: false, timeout: 150)
+
+      assert_receive {:tel, [:ex_cep, :security, :rejected], %{},
+                      %{role: :gateway, fun_name: "CtrlCmd", reason: :unsigned_control_command}}
+
+      # 3. All metric_specs reference declared Telemetry.events()
+      all_events = MapSet.new(ExCEP.Telemetry.events())
+      specs = ExCEP.Telemetry.metric_specs()
+      assert length(specs) >= 10
+
+      for spec <- specs do
+        assert MapSet.member?(all_events, spec.event_name)
+      end
+
+      :ok = ExCEP.disconnect(gw)
+      :ok = ExCEP.stop_server(biz)
+    end
+  end
+
+  describe "P0 security & robustness regression tests" do
+    test "EX-C1: truncated zlib compressed frame returns error instead of infinite loop" do
+      # Valid zlib header (0x78 0x9C) followed by truncated deflate stream
+      truncated_zlib = <<0x78, 0x9C, 0x01, 0x05, 0x00>>
+      len = byte_size(truncated_zlib)
+      # ctrl = 0x04 (compressed?: true)
+      wire =
+        <<0xEB, 0x90, 0xEB, 0x90, len::16, 0x04, 0x00, "GW-1", 0::size(20 * 8),
+          truncated_zlib::binary>>
+
+      assert {:error, :decompression_failed} = ExCEP.Codec.Frame.decode(wire)
+    end
+
+    test "EX-C2: IcdParser rejects XXE DOCTYPE/ENTITY declarations" do
+      xxe = """
+      <?xml version="1.0"?>
+      <!DOCTYPE foo [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+      <SCL><Header id="&xxe;"/></SCL>
+      """
+
+      assert {:error, :xxe_not_allowed} = ExCEP.parse_model_icd(xxe)
+    end
+
+    test "EX-H3 & EX-H4: FileTransfer enforces size cap and handles malformed JSON safely" do
+      alias ExCEP.Gateway.FileTransfer
+
+      xfer = %{path: "/tmp/a", crc: "0x00000000", size: "10", chunks: [], received_bytes: 0}
+      # Non-binary Content does not crash
+      bad_seg =
+        ExCEP.Codec.DataAsdu.new("FileDataTrans", "GW-1", :request, %{
+          "FileSegNo" => "1",
+          "Content" => 123,
+          "Continue" => "0"
+        })
+
+      assert {:error, :data_format_error, :invalid_base64} =
+               FileTransfer.append_segment(xfer, bad_seg)
+
+      # Exceeding declared FileSize (10 bytes) rejected immediately
+      big_seg =
+        ExCEP.Codec.DataAsdu.new("FileDataTrans", "GW-1", :request, %{
+          "FileSegNo" => "1",
+          "Content" => Base.encode64("0123456789ABCDEF"),
+          "Continue" => "1"
+        })
+
+      assert {:error, :file_format_error, {:file_too_large, 16, 10}} =
+               FileTransfer.append_segment(xfer, big_seg)
+
+      # Non-numeric FileSize and non-binary FileCrc do not crash
+      assert {:error, :invalid_file_size} =
+               FileTransfer.verify_file("abc", "0x12345678", "not-a-num")
+
+      assert {:error, :invalid_crc} = ExCEP.Common.Types.parse_crc32_hex(nil)
+    end
+
+    test "EX-H5: encrypted frame without SM2 signature is rejected when signer & cipher are configured" do
+      {pub, priv} = SM2.generate_keypair()
+      sm4_key = :crypto.strong_rand_bytes(16)
+      signer = {SM2, private_key: priv, peer_public_key: pub}
+      cipher = {SM4, key: sm4_key, mode: :cbc}
+
+      {:ok, unsigned_enc} =
+        ExCEP.Codec.Frame.encode(
+          %ExCEP.Codec.Frame{gateway_id: "GW-1", asdu: "secret", signed?: false},
+          cipher: cipher
+        )
+
+      assert {:error, :unsigned_encrypted_frame} =
+               ExCEP.Codec.Frame.decode(unsigned_enc, signer: signer, cipher: cipher)
+    end
+
+    test "EX-M1/M2/M7/L3: SM2 d=n-1 rejected, CA requires peer cert, SBO checks CtrlVal, model regex rejects newline" do
+      n_minus_1 =
+        <<0xFFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFF7203DF6B21C6052B53BBF40939D54122::unsigned-big-256>>
+
+      assert {:error, :missing_or_invalid_private_key} =
+               SM2.sign("test", private_key: n_minus_1)
+
+      assert {:error, :invalid_private_key} = ExCEP.Crypto.Cert.parse_private_key(n_minus_1)
+
+      # Passing ca_cert with raw peer_public_key (instead of peer_cert) must fail
+      {ca_pub, ca_priv} = SM2.generate_keypair()
+      {:ok, _ca, ca_pem} = ExCEP.Crypto.Cert.generate_cert(ca_priv, subject: %{"CN" => "CA"})
+
+      assert {:error, :ca_verification_requires_peer_cert} =
+               ExCEP.build_sm2_signer(peer_public_key: ca_pub, ca_cert: ca_pem)
+
+      # Model name with trailing newline rejected
+      assert {:error, :invalid_model_name} = Model.validate_model_name("CSG_BRK01_J_V1.00\n")
+
+      # SBO execute with mismatched CtrlVal rejected
+      {:ok, hstate} = ExCEP.Gateway.DefaultHandler.init(gateway_id: "GW-1")
+
+      sel =
+        ExCEP.Codec.Services.Business.ctrl_cmd("GW-1", "D1", "CB1", :yk_select, "1")
+
+      {:reply, %{data: %{"Status" => "0"}}, hstate} =
+        ExCEP.Gateway.DefaultHandler.handle_asdu(sel, :business, hstate)
+
+      bad_exec =
+        ExCEP.Codec.Services.Business.ctrl_cmd("GW-1", "D1", "CB1", :yk_execute, "0")
+
+      {:reply, %{data: %{"Status" => "1"}}, _hstate} =
+        ExCEP.Gateway.DefaultHandler.handle_asdu(bad_exec, :business, hstate)
     end
   end
 end

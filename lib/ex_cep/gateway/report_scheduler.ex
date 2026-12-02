@@ -137,17 +137,31 @@ defmodule ExCEP.Gateway.ReportScheduler do
   end
 
   @impl true
-  def handle_info({:periodic_tick, dev_id, svc_id, period_ms}, state) do
-    do_periodic_upload(state, dev_id, svc_id)
-    tref = Process.send_after(self(), {:periodic_tick, dev_id, svc_id, period_ms}, period_ms)
-    {:noreply, %{state | timers: Map.put(state.timers, {dev_id, svc_id}, tref)}}
+  def handle_info({:periodic_tick, token, dev_id, svc_id, period_ms}, state) do
+    case Map.get(state.timers, {dev_id, svc_id}) do
+      {^token, _old_tref} ->
+        do_periodic_upload(state, dev_id, svc_id)
+        new_token = make_ref()
+
+        tref =
+          Process.send_after(
+            self(),
+            {:periodic_tick, new_token, dev_id, svc_id, period_ms},
+            period_ms
+          )
+
+        {:noreply, %{state | timers: Map.put(state.timers, {dev_id, svc_id}, {new_token, tref})}}
+
+      _stale ->
+        {:noreply, state}
+    end
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
 
   @impl true
   def terminate(_reason, state) do
-    Enum.each(state.timers, fn {_k, tref} -> Process.cancel_timer(tref) end)
+    Enum.each(state.timers, fn {_k, {_token, tref}} -> Process.cancel_timer(tref) end)
     :ok
   end
 
@@ -156,7 +170,7 @@ defmodule ExCEP.Gateway.ReportScheduler do
   # ---------------------------------------------------------------------------
 
   defp reschedule_timers(state) do
-    Enum.each(state.timers, fn {_k, tref} -> Process.cancel_timer(tref) end)
+    Enum.each(state.timers, fn {_k, {_token, tref}} -> Process.cancel_timer(tref) end)
 
     timers =
       for {dev_id, model} <- state.devices,
@@ -165,8 +179,16 @@ defmodule ExCEP.Gateway.ReportScheduler do
           rule != nil and rule.period_sec > 0,
           into: %{} do
         period_ms = rule.period_sec * 1_000
-        tref = Process.send_after(self(), {:periodic_tick, dev_id, svc_id, period_ms}, period_ms)
-        {{dev_id, svc_id}, tref}
+        token = make_ref()
+
+        tref =
+          Process.send_after(
+            self(),
+            {:periodic_tick, token, dev_id, svc_id, period_ms},
+            period_ms
+          )
+
+        {{dev_id, svc_id}, {token, tref}}
       end
 
     %{state | timers: timers}
@@ -209,7 +231,11 @@ defmodule ExCEP.Gateway.ReportScheduler do
 
     _ =
       Task.start(fn ->
-        _ = Client.report_data_spont(state.client, state.gateway_id, devices_payload, cot: cot)
+        try do
+          _ = Client.report_data_spont(state.client, state.gateway_id, devices_payload, cot: cot)
+        catch
+          :exit, _ -> :ok
+        end
       end)
 
     :ok

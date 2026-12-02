@@ -33,7 +33,7 @@ defmodule ExCEP.ClientServerTest do
         signer: cluster_signer,
         handler_opts: [
           on_asdu: fn gw_id, asdu, ch ->
-            send(test_pid, {:cluster_rx, ch, gw_id, asdu.fun_name})
+            send(test_pid, {:cluster_rx, ch, gw_id, asdu.head.fun_name})
           end,
           on_file_received: fn gw_id, path, content ->
             send(test_pid, {:file_rx, gw_id, path, content})
@@ -50,7 +50,7 @@ defmodule ExCEP.ClientServerTest do
         signer: cluster_signer,
         handler_opts: [
           on_asdu: fn gw_id, asdu, ch ->
-            send(test_pid, {:cluster_rx, ch, gw_id, asdu.fun_name})
+            send(test_pid, {:cluster_rx, ch, gw_id, asdu.head.fun_name})
           end
         ]
       )
@@ -123,31 +123,34 @@ defmodule ExCEP.ClientServerTest do
     # -------------------------------------------------------------------------
     # 1. Management Channel Tests (Section 7)
     # -------------------------------------------------------------------------
-    {:ok, %DataAsdu{fun_name: "TimeSyncResp", data: %{"Status" => "0"}}} =
+    {:ok, %DataAsdu{head: %{fun_name: "TimeSyncResp"}, data: %{"Status" => "0"}}} =
       ManagementClient.sync_time(mgmt_server, "GW-SZ-001")
 
-    {:ok, %DataAsdu{fun_name: "TimeReadResp", data: %{"Time" => time_str}}} =
+    {:ok, %DataAsdu{head: %{fun_name: "TimeReadResp"}, data: %{"Time" => time_str}}} =
       ManagementClient.read_time(mgmt_server, "GW-SZ-001")
 
     assert is_binary(time_str)
 
-    {:ok, %DataAsdu{fun_name: "DeviceInfoResp", data: %{"Dev" => %{"DevType" => "II"}}}} =
+    {:ok, %DataAsdu{head: %{fun_name: "DeviceInfoResp"}, data: %{"Dev" => %{"DevType" => "II"}}}} =
       ManagementClient.device_info(mgmt_server, "GW-SZ-001")
 
-    {:ok, %DataAsdu{fun_name: "DeviceStatusResp", data: %{"CpuRate" => _}}} =
+    {:ok, %DataAsdu{head: %{fun_name: "DeviceStatusResp"}, data: %{"CpuRate" => _}}} =
       ManagementClient.device_status(mgmt_server, "GW-SZ-001")
 
-    {:ok, %DataAsdu{fun_name: "ConInstallResp", data: %{"Status" => "0"}}} =
+    {:ok, %DataAsdu{head: %{fun_name: "ConInstallResp"}, data: %{"Status" => "0"}}} =
       ManagementClient.container_install(mgmt_server, "GW-SZ-001", "edge-app-con")
 
     {:ok,
-     %DataAsdu{fun_name: "ConStatusResp", data: %{"ContStatus" => [%{"State" => "running"}]}}} =
+     %DataAsdu{
+       head: %{fun_name: "ConStatusResp"},
+       data: %{"ContStatus" => [%{"State" => "running"}]}
+     }} =
       ManagementClient.container_status(mgmt_server, "GW-SZ-001", "edge-app-con")
 
-    {:ok, %DataAsdu{fun_name: "ConStopResp", data: %{"Status" => "0"}}} =
+    {:ok, %DataAsdu{head: %{fun_name: "ConStopResp"}, data: %{"Status" => "0"}}} =
       ManagementClient.container_stop(mgmt_server, "GW-SZ-001", "edge-app-con")
 
-    {:ok, %DataAsdu{fun_name: "AppInstallResp", data: %{"Status" => "0"}}} =
+    {:ok, %DataAsdu{head: %{fun_name: "AppInstallResp"}, data: %{"Status" => "0"}}} =
       ManagementClient.app_install(
         mgmt_server,
         "GW-SZ-001",
@@ -159,7 +162,10 @@ defmodule ExCEP.ClientServerTest do
       )
 
     {:ok,
-     %DataAsdu{fun_name: "AppInstallStatusResp", data: %{"State" => "5", "Progress" => "100"}}} =
+     %DataAsdu{
+       head: %{fun_name: "AppInstallStatusResp"},
+       data: %{"State" => "5", "Progress" => "100"}
+     }} =
       ManagementClient.app_install_status(mgmt_server, "GW-SZ-001", "job-1")
 
     # Gateway -> Cluster SysAlarm
@@ -182,14 +188,17 @@ defmodule ExCEP.ClientServerTest do
     # -------------------------------------------------------------------------
     {:ok,
      %DataAsdu{
-       fun_name: "GetModelResp",
+       head: %{fun_name: "GetModelResp"},
        data: %{"Models" => [%{"ModelName" => "CSG_INV-100_J_V1.00"}]}
      }} =
       ControlClient.get_model(biz_server, "GW-SZ-001")
 
     # Subscription + Query
     {:ok,
-     %DataAsdu{fun_name: "DataSubsResp", data: %{"Subs" => [%{"Model" => "CSG_INV-100_J_V1.00"}]}}} =
+     %DataAsdu{
+       head: %{fun_name: "DataSubsResp"},
+       data: %{"Subs" => [%{"Model" => "CSG_INV-100_J_V1.00"}]}
+     }} =
       ControlClient.subscribe(biz_server, "GW-SZ-001", [
         %{
           "Model" => "CSG_INV-100_J_V1.00",
@@ -208,7 +217,7 @@ defmodule ExCEP.ClientServerTest do
       ])
 
     # Data Read
-    {:ok, %DataAsdu{fun_name: "DataReadResp", data: %{"Devices" => [dev_resp]}}} =
+    {:ok, %DataAsdu{head: %{fun_name: "DataReadResp"}, data: %{"Devices" => [dev_resp]}}} =
       ControlClient.read_data(biz_server, "GW-SZ-001", [
         %{
           "DeviceId" => "DEV-INV-1",
@@ -220,11 +229,11 @@ defmodule ExCEP.ClientServerTest do
              dev_resp["Services"]
 
     # Remote Control SBO (Select -> Execute) with automatic SM2 signing
-    {:ok, %DataAsdu{fun_name: "CtrlCmdResp", data: %{"Status" => "0"}}} =
+    {:ok, %DataAsdu{head: %{fun_name: "CtrlCmdResp"}, data: %{"Status" => "0"}}} =
       ControlClient.sbo_control(biz_server, "GW-SZ-001", "DEV-INV-1", "Breaker1", :yk, "1")
 
     # Direct Regulation (YT Direct)
-    {:ok, %DataAsdu{fun_name: "CtrlCmdResp", data: %{"Status" => "0"}}} =
+    {:ok, %DataAsdu{head: %{fun_name: "CtrlCmdResp"}, data: %{"Status" => "0"}}} =
       ControlClient.direct_control(
         biz_server,
         "GW-SZ-001",
@@ -235,12 +244,12 @@ defmodule ExCEP.ClientServerTest do
       )
 
     # Parameter Preset -> Activate -> Read back
-    {:ok, %DataAsdu{fun_name: "ParaActivateResp", data: %{"Status" => "0"}}} =
+    {:ok, %DataAsdu{head: %{fun_name: "ParaActivateResp"}, data: %{"Status" => "0"}}} =
       ControlClient.update_parameters(biz_server, "GW-SZ-001", "DEV-INV-1", [
         %{"P_limit" => "600.0"}
       ])
 
-    {:ok, %DataAsdu{fun_name: "ParaReadResp", data: %{"Devices" => [para_dev]}}} =
+    {:ok, %DataAsdu{head: %{fun_name: "ParaReadResp"}, data: %{"Devices" => [para_dev]}}} =
       ControlClient.read_parameters(biz_server, "GW-SZ-001", [
         %{
           "DeviceId" => "DEV-INV-1",
@@ -254,12 +263,13 @@ defmodule ExCEP.ClientServerTest do
     # Topology & History
     {:ok,
      %DataAsdu{
-       fun_name: "GetTopoFileResp",
+       head: %{fun_name: "GetTopoFileResp"},
        data: %{"FileList" => [%{"FullPathFileName" => "/topo/station1.json"}]}
      }} =
       ControlClient.get_topo_files(biz_server, "GW-SZ-001")
 
-    {:ok, %DataAsdu{fun_name: "GetHisDataResp", data: %{"Continue" => "0", "Devices" => [_]}}} =
+    {:ok,
+     %DataAsdu{head: %{fun_name: "GetHisDataResp"}, data: %{"Continue" => "0", "Devices" => [_]}}} =
       ControlClient.get_history(biz_server, "GW-SZ-001", [
         %{
           "DeviceId" => "DEV-INV-1",
@@ -279,14 +289,15 @@ defmodule ExCEP.ClientServerTest do
 
     {:ok,
      %DataAsdu{
-       fun_name: "DevAddResp",
+       head: %{fun_name: "DevAddResp"},
        data: %{"Devices" => [%{"DeviceId" => "DEV-INV-2", "Status" => "0"}]}
      }} =
       Client.report_dev_add(biz_client, "GW-SZ-001", [
         %{"DeviceId" => "DEV-INV-2", "DeviceDesc" => "光伏逆变器2", "Model" => "CSG_INV-100_J_V1.00"}
       ])
 
-    {:ok, %DataAsdu{fun_name: "DataSpontResp", data: %{"Devices" => [%{"Status" => "0"}]}}} =
+    {:ok,
+     %DataAsdu{head: %{fun_name: "DataSpontResp"}, data: %{"Devices" => [%{"Status" => "0"}]}}} =
       Client.report_data_spont(biz_client, "GW-SZ-001", [
         %{
           "DeviceId" => "DEV-INV-1",

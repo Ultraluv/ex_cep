@@ -153,7 +153,7 @@ defmodule ExCEP.Cluster.Session do
 
   @impl true
   def handle_call({:send_asdu, asdu, opts}, _from, state) do
-    gw_id = state.gateway_id || asdu.node_id
+    gw_id = state.gateway_id || asdu.head.node_id
 
     case send_data_frame(state, gw_id, asdu, opts) do
       :ok -> {:reply, :ok, touch_activity(state)}
@@ -162,22 +162,26 @@ defmodule ExCEP.Cluster.Session do
   end
 
   def handle_call({:request, %DataAsdu{} = asdu, opts, timeout}, from, state) do
-    gw_id = state.gateway_id || asdu.node_id
+    if Map.has_key?(state.pending, asdu.head.mid) do
+      {:reply, {:error, :duplicate_mid}, state}
+    else
+      gw_id = state.gateway_id || asdu.head.node_id
 
-    case send_data_frame(state, gw_id, asdu, opts) do
-      :ok ->
-        tref = Process.send_after(self(), {:req_timeout, asdu.mid}, timeout)
-        pending = Map.put(state.pending, asdu.mid, {from, tref})
-        {:noreply, %{touch_activity(state) | pending: pending}}
+      case send_data_frame(state, gw_id, asdu, opts) do
+        :ok ->
+          tref = Process.send_after(self(), {:req_timeout, asdu.head.mid}, timeout)
+          pending = Map.put(state.pending, asdu.head.mid, {from, tref})
+          {:noreply, %{touch_activity(state) | pending: pending}}
 
-      {:error, _} = err ->
-        {:reply, err, state}
+        {:error, _} = err ->
+          {:reply, err, state}
+      end
     end
   end
 
   def handle_call({:pull_file, remote_path, opts, timeout}, from, state) do
     gw_id = state.gateway_id || Keyword.get(opts, :node_id, "GW-001")
-    cmd_id = Keyword.get_lazy(opts, :cmd_id, &Types.next_uint32_id/0)
+    cmd_id = to_string(Keyword.get_lazy(opts, :cmd_id, &Types.next_uint32_id/0))
     asdu = Common.file_get(gw_id, remote_path, cmd_id: cmd_id)
 
     Telemetry.execute([:ex_cep, :file_transfer, :start], %{}, %{
@@ -195,7 +199,7 @@ defmodule ExCEP.Cluster.Session do
           from: from,
           tref: tref,
           path: remote_path,
-          mid: asdu.mid,
+          mid: asdu.head.mid,
           stage: :await_brief,
           crc: nil,
           size: nil,
@@ -212,31 +216,15 @@ defmodule ExCEP.Cluster.Session do
 
   @impl true
   def handle_info(:socket_ready, state) do
-    Telemetry.execute([:ex_cep, :cluster, :session, :opened], %{}, %{channel: state.channel})
+    case Socket.handshake(state.socket) do
+      {:ok, sock} ->
+        state = %{state | socket: sock}
+        Telemetry.execute([:ex_cep, :cluster, :session, :opened], %{}, %{channel: state.channel})
+        start_session_after_handshake(state)
 
-    if state.require_auth do
-      case perform_server_auth(state) do
-        {:ok, gateway_id, gateway_name, rest_buf} ->
-          finalize_session_open(state, gateway_id, gateway_name, rest_buf)
-
-        {:error, reason} ->
-          Logger.warning("[ExCEP.Cluster.Session] Auth failed: #{inspect(reason)}")
-          Socket.close(state.socket)
-          {:stop, :normal, state}
-      end
-    else
-      :ok = Socket.setopts(state.socket, active: :once)
-      timer = schedule_heartbeat(state.heartbeat_interval_ms)
-      now = System.monotonic_time(:millisecond)
-
-      {:noreply,
-       %{
-         state
-         | authenticated?: true,
-           heartbeat_timer: timer,
-           last_activity_ms: now,
-           last_rx_ms: now
-       }}
+      {:error, reason} ->
+        Logger.warning("[ExCEP.Cluster.Session] TLS handshake failed: #{inspect(reason)}")
+        {:stop, :normal, state}
     end
   end
 
@@ -245,8 +233,7 @@ defmodule ExCEP.Cluster.Session do
 
     state = %{
       state
-      | last_activity_ms: now,
-        last_rx_ms: now,
+      | last_rx_ms: now,
         buffer: <<state.buffer::binary, data::binary>>
     }
 
@@ -271,10 +258,17 @@ defmodule ExCEP.Cluster.Session do
     now = System.monotonic_time(:millisecond)
 
     if state.last_rx_ms > 0 and now - state.last_rx_ms >= state.heartbeat_timeout_ms do
+      Telemetry.execute(
+        [:ex_cep, :heartbeat, :timeout],
+        %{rx_idle_ms: now - state.last_rx_ms},
+        %{role: :cluster, gateway_id: state.gateway_id, channel: state.channel}
+      )
+
       {:stop, :normal, state}
     else
       state =
-        if state.gateway_id != nil and now - state.last_activity_ms >= state.heartbeat_interval_ms do
+        if state.gateway_id != nil and
+             now - state.last_activity_ms >= max(state.heartbeat_interval_ms - 100, 0) do
           _ = send_data_frame(state, state.gateway_id, Common.health(state.gateway_id), [])
           touch_activity(state)
         else
@@ -383,7 +377,17 @@ defmodule ExCEP.Cluster.Session do
   defp run_authenticator(nil, _gw_id, _req), do: :ok
 
   defp run_authenticator(fun, gw_id, req) when is_function(fun, 2) do
-    if fun.(gw_id, req), do: :ok, else: {:error, :unauthorized_gateway}
+    if fun.(gw_id, req) do
+      :ok
+    else
+      Telemetry.execute([:ex_cep, :security, :rejected], %{}, %{
+        role: :cluster,
+        gateway_id: gw_id,
+        reason: :unauthorized_gateway
+      })
+
+      {:error, :unauthorized_gateway}
+    end
   end
 
   defp resolve_local_ip(_socket, ip) when not is_nil(ip), do: {:ok, ip}
@@ -406,15 +410,46 @@ defmodule ExCEP.Cluster.Session do
       verify_signature: state.signer != nil
     ]
 
-    case Frame.decode_stream(state.buffer, decode_opts) do
-      {:ok, frames, rest} ->
-        state = %{state | buffer: rest}
-        Enum.reduce(frames, state, &handle_incoming_frame/2)
+    drain_frames(state, decode_opts)
+  end
 
-      {:error, reason, _rest} ->
+  defp drain_frames(state, decode_opts) do
+    case Frame.decode_next(state.buffer, decode_opts) do
+      {:ok, frame, rest} ->
+        state = handle_incoming_frame(frame, %{state | buffer: rest})
+        drain_frames(state, decode_opts)
+
+      {:more, rest} ->
+        %{state | buffer: rest}
+
+      {:error, reason} ->
+        Telemetry.execute([:ex_cep, :frame, :decode_error], %{}, %{
+          role: :cluster,
+          gateway_id: state.gateway_id,
+          channel: state.channel,
+          reason: reason
+        })
+
         Logger.warning("[ExCEP.Cluster.Session] Frame decode error: #{inspect(reason)}")
         %{state | buffer: <<>>}
     end
+  end
+
+  defp handle_incoming_frame(%Frame{auth?: false, gateway_id: gw_id} = _frame, state)
+       when not is_nil(state.gateway_id) and gw_id != state.gateway_id do
+    Telemetry.execute([:ex_cep, :security, :rejected], %{}, %{
+      role: :cluster,
+      gateway_id: state.gateway_id,
+      claimed_gateway_id: gw_id,
+      channel: state.channel,
+      reason: :gateway_id_mismatch
+    })
+
+    Logger.warning(
+      "[ExCEP.Cluster.Session] Rejected spoofed GatewayId=#{gw_id} on session=#{state.gateway_id}"
+    )
+
+    state
   end
 
   defp handle_incoming_frame(%Frame{auth?: false, gateway_id: gw_id, asdu: json} = frame, state) do
@@ -430,17 +465,18 @@ defmodule ExCEP.Cluster.Session do
       gateway_id: gw_id,
       channel: state.channel,
       compressed?: frame.compressed?,
-      signed?: frame.signed?
+      signed?: frame.signed?,
+      raw: Frame.raw_wire(frame)
     })
 
     case DataAsdu.decode(json) do
-      {:ok, %DataAsdu{fun_name: "Health"}} ->
+      {:ok, %DataAsdu{head: %{fun_name: "Health"}}} ->
         state
 
-      {:ok, %DataAsdu{fun_name: "FileGetResp"} = asdu} ->
+      {:ok, %DataAsdu{head: %{fun_name: "FileGetResp"}} = asdu} ->
         handle_file_get_resp(asdu, state)
 
-      {:ok, %DataAsdu{fun_name: "FileDataTrans"} = asdu} ->
+      {:ok, %DataAsdu{head: %{fun_name: "FileDataTrans"}} = asdu} ->
         cmd_id = to_string(Map.get(asdu.data, "CmdId", ""))
 
         if Map.has_key?(state.active_pulls, cmd_id) do
@@ -449,7 +485,7 @@ defmodule ExCEP.Cluster.Session do
           dispatch_asdu(gw_id, asdu, state)
         end
 
-      {:ok, %DataAsdu{mid: mid} = asdu} ->
+      {:ok, %DataAsdu{head: %{mid: mid}} = asdu} ->
         case Map.pop(state.pending, mid) do
           {{from, tref}, pending} ->
             Process.cancel_timer(tref)
@@ -472,7 +508,7 @@ defmodule ExCEP.Cluster.Session do
     Telemetry.execute([:ex_cep, :cluster, :report, :received], %{}, %{
       gateway_id: gw_id,
       channel: state.channel,
-      fun_name: asdu.fun_name
+      fun_name: asdu.head.fun_name
     })
 
     case state.handler_mod.handle_asdu(gw_id, asdu, state.channel, state.handler_state) do
@@ -569,5 +605,32 @@ defmodule ExCEP.Cluster.Session do
 
   defp touch_activity(state) do
     %{state | last_activity_ms: System.monotonic_time(:millisecond)}
+  end
+
+  defp start_session_after_handshake(state) do
+    if state.require_auth do
+      case perform_server_auth(state) do
+        {:ok, gateway_id, gateway_name, rest_buf} ->
+          finalize_session_open(state, gateway_id, gateway_name, rest_buf)
+
+        {:error, reason} ->
+          Logger.warning("[ExCEP.Cluster.Session] Auth failed: #{inspect(reason)}")
+          Socket.close(state.socket)
+          {:stop, :normal, state}
+      end
+    else
+      :ok = Socket.setopts(state.socket, active: :once)
+      timer = schedule_heartbeat(state.heartbeat_interval_ms)
+      now = System.monotonic_time(:millisecond)
+
+      {:noreply,
+       %{
+         state
+         | authenticated?: true,
+           heartbeat_timer: timer,
+           last_activity_ms: now,
+           last_rx_ms: now
+       }}
+    end
   end
 end

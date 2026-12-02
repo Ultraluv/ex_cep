@@ -10,15 +10,20 @@ defmodule ExCEP.Gateway.ReconnectWorker do
   use GenServer
 
   alias ExCEP.Gateway.Client
+  alias ExCEP.Telemetry
+  alias ExCEP.Transport.ConnectionParams
 
   defstruct [
     :client,
+    :channel,
+    :gateway_id,
     :on_connected,
     :on_disconnected,
     :reconnect_timer,
     initial_backoff_ms: 500,
     max_backoff_ms: 15_000,
     current_backoff_ms: 500,
+    attempt: 0,
     connected?: false
   ]
 
@@ -54,15 +59,24 @@ defmodule ExCEP.Gateway.ReconnectWorker do
       ])
       |> Keyword.put(:closed_handler, {__MODULE__, :notify_closed, [self()]})
 
+    params =
+      case Keyword.get(client_opts, :params) do
+        %ConnectionParams{} = p -> p
+        _ -> ConnectionParams.new(client_opts)
+      end
+
     {:ok, client} = Client.start_link(client_opts)
 
     state = %__MODULE__{
       client: client,
+      channel: params.channel,
+      gateway_id: params.gateway_id,
       on_connected: Keyword.get(opts, :on_connected),
       on_disconnected: Keyword.get(opts, :on_disconnected),
       initial_backoff_ms: initial_backoff,
       max_backoff_ms: max_backoff,
-      current_backoff_ms: initial_backoff
+      current_backoff_ms: initial_backoff,
+      attempt: 0
     }
 
     send(self(), :attempt_connect)
@@ -74,8 +88,19 @@ defmodule ExCEP.Gateway.ReconnectWorker do
   def handle_call(:connected?, _from, state), do: {:reply, state.connected?, state}
 
   @impl true
+  def handle_info(:attempt_connect, %{connected?: true} = state) do
+    {:noreply, %{state | reconnect_timer: nil}}
+  end
+
   def handle_info(:attempt_connect, state) do
-    case Client.connect(state.client) do
+    result =
+      try do
+        Client.connect(state.client)
+      catch
+        :exit, reason -> {:error, {:connect_exit, reason}}
+      end
+
+    case result do
       :ok ->
         invoke_cb(state.on_connected, [state.client])
 
@@ -84,31 +109,60 @@ defmodule ExCEP.Gateway.ReconnectWorker do
            state
            | connected?: true,
              current_backoff_ms: state.initial_backoff_ms,
+             attempt: 0,
              reconnect_timer: nil
          }}
 
-      {:error, _reason} ->
+      {:error, reason} ->
+        attempt = state.attempt + 1
         delay = state.current_backoff_ms
         timer = Process.send_after(self(), :attempt_connect, delay)
         next_backoff = min(delay * 2, state.max_backoff_ms)
 
+        emit_reconnect_scheduled(state, delay, attempt, reason)
+
         {:noreply,
-         %{state | connected?: false, current_backoff_ms: next_backoff, reconnect_timer: timer}}
+         %{
+           state
+           | connected?: false,
+             attempt: attempt,
+             current_backoff_ms: next_backoff,
+             reconnect_timer: timer
+         }}
     end
   end
 
   def handle_info({:cep_disconnected, reason}, state) do
     invoke_cb(state.on_disconnected, [reason])
     if state.reconnect_timer, do: Process.cancel_timer(state.reconnect_timer)
-    timer = Process.send_after(self(), :attempt_connect, state.initial_backoff_ms)
+    delay = state.initial_backoff_ms
+    attempt = 1
+    timer = Process.send_after(self(), :attempt_connect, delay)
+    next_backoff = min(delay * 2, state.max_backoff_ms)
+
+    emit_reconnect_scheduled(state, delay, attempt, reason)
 
     {:noreply,
      %{
        state
        | connected?: false,
-         current_backoff_ms: state.initial_backoff_ms,
+         attempt: attempt,
+         current_backoff_ms: next_backoff,
          reconnect_timer: timer
      }}
+  end
+
+  defp emit_reconnect_scheduled(state, delay_ms, attempt, reason) do
+    Telemetry.execute(
+      [:ex_cep, :gateway, :reconnect, :scheduled],
+      %{delay_ms: delay_ms},
+      %{
+        channel: state.channel,
+        gateway_id: state.gateway_id,
+        attempt: attempt,
+        reason: Telemetry.normalize_reason(reason)
+      }
+    )
   end
 
   defp invoke_cb(nil, _args), do: :ok

@@ -89,14 +89,26 @@ defmodule ExCEP.Model.Parser do
   @spec validate(Model.t()) :: :ok | {:error, term()}
   def validate(%Model{} = model) do
     with :ok <- Model.validate_model_name(model.model) do
-      Enum.reduce_while(model.services, :ok, fn %Service{service_id: svc_id, dos: dos}, :ok ->
-        with :ok <- validate_service_id(svc_id),
-             :ok <- validate_points(svc_id, dos) do
-          {:cont, :ok}
-        else
-          {:error, _} = err -> {:halt, err}
+      model.services
+      |> Enum.reduce_while({:ok, MapSet.new()}, fn %Service{service_id: svc_id, dos: dos},
+                                                   {:ok, seen} ->
+        cond do
+          MapSet.member?(seen, svc_id) ->
+            {:halt, {:error, {:duplicate_service_id, svc_id}}}
+
+          true ->
+            with :ok <- validate_service_id(svc_id),
+                 :ok <- validate_points(svc_id, dos) do
+              {:cont, {:ok, MapSet.put(seen, svc_id)}}
+            else
+              {:error, _} = err -> {:halt, err}
+            end
         end
       end)
+      |> case do
+        {:ok, _seen} -> :ok
+        {:error, _} = err -> err
+      end
     end
   end
 

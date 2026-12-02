@@ -57,7 +57,7 @@ defmodule ExCEP.Cluster.DefaultHandler do
     dispatch(gateway_id, asdu, state)
   end
 
-  defp dispatch(_gw, %DataAsdu{fun_name: "ModelChange"} = req, state) do
+  defp dispatch(_gw, %DataAsdu{head: %{fun_name: "ModelChange"}} = req, state) do
     results =
       req.data
       |> Map.get("Models", [])
@@ -66,28 +66,28 @@ defmodule ExCEP.Cluster.DefaultHandler do
     {:reply, Business.model_change_resp(req, results), state}
   end
 
-  defp dispatch(_gw, %DataAsdu{fun_name: "DevAdd"} = req, state) do
+  defp dispatch(_gw, %DataAsdu{head: %{fun_name: "DevAdd"}} = req, state) do
     results = ok_device_results(req.data)
     {:reply, Business.dev_add_resp(req, results), state}
   end
 
-  defp dispatch(_gw, %DataAsdu{fun_name: "DevUpdate"} = req, state) do
+  defp dispatch(_gw, %DataAsdu{head: %{fun_name: "DevUpdate"}} = req, state) do
     results = ok_device_results(req.data)
     {:reply, Business.dev_update_resp(req, results), state}
   end
 
-  defp dispatch(_gw, %DataAsdu{fun_name: "DevDel"} = req, state) do
+  defp dispatch(_gw, %DataAsdu{head: %{fun_name: "DevDel"}} = req, state) do
     results = ok_device_results(req.data)
     {:reply, Business.dev_del_resp(req, results), state}
   end
 
-  defp dispatch(_gw, %DataAsdu{fun_name: "DataSpont"} = req, state) do
+  defp dispatch(_gw, %DataAsdu{head: %{fun_name: "DataSpont"}} = req, state) do
     results = ok_device_results(req.data)
     {:reply, Business.data_spont_resp(req, results), state}
   end
 
   # Section 6.2.1 Gateway -> Cluster FileGet (e.g. DeviceUpdate / AppInstall package download)
-  defp dispatch(gw, %DataAsdu{fun_name: "FileGet"} = req, state) do
+  defp dispatch(gw, %DataAsdu{head: %{fun_name: "FileGet"}} = req, state) do
     path = Map.get(req.data, "FullPathFileName", "")
     cmd_id = to_string(Map.get(req.data, "CmdId", "0"))
 
@@ -104,8 +104,17 @@ defmodule ExCEP.Cluster.DefaultHandler do
         session_pid = self()
 
         Task.start(fn ->
-          _ =
-            FileTransfer.serve_file_chunks(&Session.request(session_pid, &1), gw, cmd_id, content)
+          try do
+            _ =
+              FileTransfer.serve_file_chunks(
+                &Session.request(session_pid, &1),
+                gw,
+                cmd_id,
+                content
+              )
+          catch
+            :exit, _ -> :ok
+          end
         end)
 
         {:reply, resp, state}
@@ -118,21 +127,34 @@ defmodule ExCEP.Cluster.DefaultHandler do
   end
 
   # Section 6.2.2 incoming FileSend + FileDataTrans reassembly
-  defp dispatch(_gw, %DataAsdu{fun_name: "FileSend"} = req, state) do
+  defp dispatch(_gw, %DataAsdu{head: %{fun_name: "FileSend"}} = req, state) do
     cmd_id = to_string(Map.get(req.data, "CmdId", "0"))
+    size_raw = Map.get(req.data, "FileSize", "0")
 
-    xfer = %{
-      path: Map.get(req.data, "FullPathFileName", ""),
-      crc: Map.get(req.data, "FileCrc", ""),
-      size: Map.get(req.data, "FileSize", "0"),
-      chunks: []
-    }
+    cond do
+      map_size(state.file_transfers) >= 32 and not Map.has_key?(state.file_transfers, cmd_id) ->
+        {:reply, Common.file_send_resp(req, {:error, :exec_cmd_error, "too many transfers"}),
+         state}
 
-    {:reply, Common.file_send_resp(req, :ok),
-     %{state | file_transfers: Map.put(state.file_transfers, cmd_id, xfer)}}
+      file_size_exceeds_limit?(size_raw) ->
+        {:reply, Common.file_send_resp(req, {:error, :file_format_error, "file too large"}),
+         state}
+
+      true ->
+        xfer = %{
+          path: Map.get(req.data, "FullPathFileName", ""),
+          crc: Map.get(req.data, "FileCrc", ""),
+          size: size_raw,
+          received_bytes: 0,
+          chunks: []
+        }
+
+        {:reply, Common.file_send_resp(req, :ok),
+         %{state | file_transfers: Map.put(state.file_transfers, cmd_id, xfer)}}
+    end
   end
 
-  defp dispatch(gw, %DataAsdu{fun_name: "FileDataTrans"} = req, state) do
+  defp dispatch(gw, %DataAsdu{head: %{fun_name: "FileDataTrans"}} = req, state) do
     cmd_id = to_string(Map.get(req.data, "CmdId", "0"))
 
     case Map.get(state.file_transfers, cmd_id) do
@@ -162,7 +184,7 @@ defmodule ExCEP.Cluster.DefaultHandler do
   end
 
   # One-way alarms & results
-  defp dispatch(_gw, %DataAsdu{fun_name: fun}, state)
+  defp dispatch(_gw, %DataAsdu{head: %{fun_name: fun}}, state)
        when fun in ["SysAlarm", "ConAlarm", "AppAlarm", "DeviceUpdateResult", "AppInstallResult"] do
     {:noreply, state}
   end
@@ -174,4 +196,15 @@ defmodule ExCEP.Cluster.DefaultHandler do
     |> Map.get("Devices", [])
     |> Enum.map(fn d -> %{"DeviceId" => Map.get(d, "DeviceId", ""), "Status" => "0"} end)
   end
+
+  defp file_size_exceeds_limit?(s) when is_integer(s), do: s > FileTransfer.max_file_size()
+
+  defp file_size_exceeds_limit?(s) when is_binary(s) do
+    case Integer.parse(s) do
+      {n, ""} -> n > FileTransfer.max_file_size()
+      _ -> false
+    end
+  end
+
+  defp file_size_exceeds_limit?(_), do: false
 end

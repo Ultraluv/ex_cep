@@ -160,7 +160,7 @@ defmodule ExCEP.Model do
   """
   @spec validate_model_name(String.t()) :: :ok | {:error, :invalid_model_name}
   def validate_model_name(name) when is_binary(name) do
-    if Regex.match?(~r/^[A-Za-z0-9\-]{1,6}_[A-Za-z0-9\-]{1,12}_[IJ]_V\d+\.\d{2}$/, name) do
+    if Regex.match?(~r/\A[A-Za-z0-9\-]{1,6}_[A-Za-z0-9\-]{1,12}_[IJ]_V\d+\.\d{2}\z/, name) do
       :ok
     else
       {:error, :invalid_model_name}

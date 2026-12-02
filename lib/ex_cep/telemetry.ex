@@ -7,16 +7,33 @@ defmodule ExCEP.Telemetry do
   ### Transport / Frame
   - `[:ex_cep, :frame, :sent]`
   - `[:ex_cep, :frame, :received]`
+  - `[:ex_cep, :frame, :decode_error]`
+
+  ### Security & Heartbeat Watchdog
+  - `[:ex_cep, :security, :rejected]` (unsigned control command, unauthorized gateway)
+  - `[:ex_cep, :heartbeat, :timeout]`
 
   ### Authentication
   - `[:ex_cep, :auth, :start | :stop | :exception]`
 
   ### Gateway Client (`ExCEP.Gateway.*`)
   - `[:ex_cep, :gateway, :connect, :start | :stop | :exception]`
-  - `[:ex_cep, :gateway, :connection, :closed]`
+  - `[:ex_cep, :gateway, :reconnect, :scheduled]`
+  - `[:ex_cep, :gateway, :channel, :ready | :closed]`
+  - `[:ex_cep, :gateway, :connection, :closed]` (legacy compatibility event)
   - `[:ex_cep, :gateway, :request, :start | :stop | :exception]`
+  - `[:ex_cep, :gateway, :response, :unmatched]`
   - `[:ex_cep, :gateway, :heartbeat, :sent | :received]`
   - `[:ex_cep, :gateway, :report, :sent]`
+
+  #### Request Timing Semantics (`[:ex_cep, :gateway, :request, :stop]`)
+  All durations are measured with `System.monotonic_time/0` (native units):
+  - `duration`: end-to-end latency from `Gateway.Client.request/3` entry (`enqueued_at`)
+    to terminal resolution (matched response, send failure, timeout, or disconnect).
+  - `queue_duration`: time spent waiting in the `Gateway.Client` GenServer mailbox
+    before request handling begins (`handle_start - enqueued_at`).
+  - `response_duration`: time from frame transmission completion (`sent_at`) to
+    terminal resolution (`stop_time - sent_at`; `0` on `:send_failed`).
 
   ### Cluster Server (`ExCEP.Cluster.*`)
   - `[:ex_cep, :cluster, :server, :start | :stop]`
@@ -27,6 +44,23 @@ defmodule ExCEP.Telemetry do
 
   ### File Transfer
   - `[:ex_cep, :file_transfer, :start | :chunk | :stop]`
+
+  ## Prometheus / `Telemetry.Metrics` Integration
+
+  `ExCEP.Telemetry.metric_specs/0` returns a dependency-free list of recommended metric
+  definitions that can be fed directly into `Telemetry.Metrics` (e.g. Phoenix LiveDashboard
+  or `TelemetryMetricsPrometheus`):
+
+      import Telemetry.Metrics
+
+      Enum.map(ExCEP.Telemetry.metric_specs(), fn spec ->
+        opts = [event_name: spec.event_name, measurement: spec.measurement, tags: spec.tags, unit: spec.unit]
+        case spec.type do
+          :counter -> counter(spec.name, opts)
+          :sum -> sum(spec.name, opts)
+          :summary -> summary(spec.name, opts)
+        end
+      end)
   """
 
   require Logger
@@ -34,16 +68,23 @@ defmodule ExCEP.Telemetry do
   @events [
     [:ex_cep, :frame, :sent],
     [:ex_cep, :frame, :received],
+    [:ex_cep, :frame, :decode_error],
+    [:ex_cep, :security, :rejected],
+    [:ex_cep, :heartbeat, :timeout],
     [:ex_cep, :auth, :start],
     [:ex_cep, :auth, :stop],
     [:ex_cep, :auth, :exception],
     [:ex_cep, :gateway, :connect, :start],
     [:ex_cep, :gateway, :connect, :stop],
     [:ex_cep, :gateway, :connect, :exception],
+    [:ex_cep, :gateway, :reconnect, :scheduled],
+    [:ex_cep, :gateway, :channel, :ready],
+    [:ex_cep, :gateway, :channel, :closed],
     [:ex_cep, :gateway, :connection, :closed],
     [:ex_cep, :gateway, :request, :start],
     [:ex_cep, :gateway, :request, :stop],
     [:ex_cep, :gateway, :request, :exception],
+    [:ex_cep, :gateway, :response, :unmatched],
     [:ex_cep, :gateway, :heartbeat, :sent],
     [:ex_cep, :gateway, :heartbeat, :received],
     [:ex_cep, :gateway, :report, :sent],
@@ -66,6 +107,179 @@ defmodule ExCEP.Telemetry do
   @spec events() :: [[atom()]]
   def events, do: @events
 
+  @doc """
+  Returns recommended metric definitions for Prometheus / `Telemetry.Metrics` / LiveDashboard
+  without requiring `:telemetry_metrics` as a library dependency.
+  """
+  @spec metric_specs() :: [map()]
+  def metric_specs do
+    [
+      %{
+        name: "ex_cep.frame.sent.bytes",
+        type: :sum,
+        event_name: [:ex_cep, :frame, :sent],
+        measurement: :bytes,
+        tags: [:channel, :fun_name, :signed?, :compressed?],
+        unit: :byte,
+        description: "Total APDU wire bytes sent"
+      },
+      %{
+        name: "ex_cep.frame.received.bytes",
+        type: :sum,
+        event_name: [:ex_cep, :frame, :received],
+        measurement: :bytes,
+        tags: [:channel, :signed?, :compressed?],
+        unit: :byte,
+        description: "Total decoded ASDU bytes received"
+      },
+      %{
+        name: "ex_cep.frame.decode_error.count",
+        type: :counter,
+        event_name: [:ex_cep, :frame, :decode_error],
+        measurement: :count,
+        tags: [:role, :channel, :reason],
+        unit: :unit,
+        description: "Frame decode / SM2 signature verification failures"
+      },
+      %{
+        name: "ex_cep.security.rejected.count",
+        type: :counter,
+        event_name: [:ex_cep, :security, :rejected],
+        measurement: :count,
+        tags: [:role, :channel, :fun_name, :reason],
+        unit: :unit,
+        description:
+          "Security policy rejections (unsigned control commands, unauthorized gateways)"
+      },
+      %{
+        name: "ex_cep.heartbeat.timeout.count",
+        type: :counter,
+        event_name: [:ex_cep, :heartbeat, :timeout],
+        measurement: :count,
+        tags: [:role, :channel],
+        unit: :unit,
+        description: "Connections closed due to heartbeat watchdog timeout"
+      },
+      %{
+        name: "ex_cep.auth.duration",
+        type: :summary,
+        event_name: [:ex_cep, :auth, :stop],
+        measurement: :duration,
+        tags: [:channel, :status],
+        unit: {:native, :millisecond},
+        description: "SM2 3-way authentication handshake duration"
+      },
+      %{
+        name: "ex_cep.cluster.request.duration",
+        type: :summary,
+        event_name: [:ex_cep, :cluster, :request, :stop],
+        measurement: :duration,
+        tags: [:fun_name, :status],
+        unit: {:native, :millisecond},
+        description: "Cluster -> Gateway request round-trip latency"
+      },
+      %{
+        name: "ex_cep.gateway.connect.duration",
+        type: :summary,
+        event_name: [:ex_cep, :gateway, :connect, :stop],
+        measurement: :duration,
+        tags: [:channel, :stage, :result],
+        unit: {:native, :millisecond},
+        description: "Gateway TCP/TLS connect and authentication duration"
+      },
+      %{
+        name: "ex_cep.gateway.reconnect.scheduled.count",
+        type: :counter,
+        event_name: [:ex_cep, :gateway, :reconnect, :scheduled],
+        measurement: :count,
+        tags: [:channel, :reason],
+        unit: :unit,
+        description: "Gateway reconnect attempts scheduled with backoff"
+      },
+      %{
+        name: "ex_cep.gateway.channel.ready.count",
+        type: :counter,
+        event_name: [:ex_cep, :gateway, :channel, :ready],
+        measurement: :count,
+        tags: [:channel],
+        unit: :unit,
+        description: "Gateway channels becoming ready after auth"
+      },
+      %{
+        name: "ex_cep.gateway.channel.closed.count",
+        type: :counter,
+        event_name: [:ex_cep, :gateway, :channel, :closed],
+        measurement: :count,
+        tags: [:channel, :reason],
+        unit: :unit,
+        description: "Gateway channel closures with normalized disconnect reason"
+      },
+      %{
+        name: "ex_cep.gateway.request.duration",
+        type: :summary,
+        event_name: [:ex_cep, :gateway, :request, :stop],
+        measurement: :duration,
+        tags: [:channel, :fun_name, :result],
+        unit: {:native, :millisecond},
+        description: "Gateway -> Cluster end-to-end request latency"
+      },
+      %{
+        name: "ex_cep.gateway.request.queue_duration",
+        type: :summary,
+        event_name: [:ex_cep, :gateway, :request, :stop],
+        measurement: :queue_duration,
+        tags: [:channel, :fun_name, :result],
+        unit: {:native, :millisecond},
+        description: "Gateway -> Cluster local mailbox queue latency before send"
+      },
+      %{
+        name: "ex_cep.gateway.request.response_duration",
+        type: :summary,
+        event_name: [:ex_cep, :gateway, :request, :stop],
+        measurement: :response_duration,
+        tags: [:channel, :fun_name, :result],
+        unit: {:native, :millisecond},
+        description: "Gateway -> Cluster peer wait latency after send"
+      },
+      %{
+        name: "ex_cep.gateway.response.unmatched.count",
+        type: :counter,
+        event_name: [:ex_cep, :gateway, :response, :unmatched],
+        measurement: :count,
+        tags: [:channel, :fun_name],
+        unit: :unit,
+        description: "Responses received with no matching pending Mid (late or wrong Mid)"
+      },
+      %{
+        name: "ex_cep.cluster.control.executed.count",
+        type: :counter,
+        event_name: [:ex_cep, :cluster, :control, :executed],
+        measurement: :count,
+        tags: [:ctrl_type, :status],
+        unit: :unit,
+        description: "Remote control / regulation commands executed"
+      },
+      %{
+        name: "ex_cep.cluster.session.authenticated.count",
+        type: :counter,
+        event_name: [:ex_cep, :cluster, :session, :authenticated],
+        measurement: :count,
+        tags: [:channel],
+        unit: :unit,
+        description: "Authenticated gateway sessions"
+      },
+      %{
+        name: "ex_cep.file_transfer.stop.bytes",
+        type: :sum,
+        event_name: [:ex_cep, :file_transfer, :stop],
+        measurement: :file_size,
+        tags: [:direction, :status],
+        unit: :byte,
+        description: "Total bytes transferred via FileGet / FileSend"
+      }
+    ]
+  end
+
   @doc "Executes a telemetry event."
   @spec execute([atom()], map(), map()) :: :ok
   def execute(event, measurements \\ %{}, metadata \\ %{}) do
@@ -78,17 +292,43 @@ defmodule ExCEP.Telemetry do
     :telemetry.span(event_prefix, start_metadata, fun)
   end
 
-  @doc "Attaches a default `Logger`-based telemetry handler."
+  @doc """
+  Normalizes an error reason into a low-cardinality atom safe for telemetry metadata
+  (never includes certificates, keys, or raw frame payloads).
+  """
+  @spec normalize_reason(term()) :: atom()
+  def normalize_reason({:auth_failed, inner}), do: normalize_reason(inner)
+  def normalize_reason({:connect_exit, inner}), do: normalize_reason(inner)
+  def normalize_reason({:socket_error, inner}), do: normalize_reason(inner)
+  def normalize_reason({:frame_error, inner}), do: normalize_reason(inner)
+  def normalize_reason({:heartbeat_send_failed, inner}), do: normalize_reason(inner)
+  def normalize_reason({:tls_alert, _}), do: :tls_alert
+  def normalize_reason({:unexpected_auth_response, _}), do: :unexpected_auth_response
+  def normalize_reason({tag, _}) when is_atom(tag), do: tag
+  def normalize_reason(reason) when is_atom(reason), do: reason
+  def normalize_reason(_), do: :unknown
+
+  @doc """
+  Attaches a default `Logger`-based telemetry handler.
+
+  ## Options
+  - `:level` - Logger level (default from `ExCEP.Config.get(:telemetry_log_level)`)
+  - `:id` - handler ID (default `"ex_cep-default-logger"`)
+  - `:raw` - when `true`, includes hex-encoded raw APDU wire bytes for frame events (default `false`)
+  - `:max_raw_bytes` - max wire bytes to hex-dump when `raw: true` (default `512`, or `:infinity`)
+  """
   @spec attach_default_logger(keyword()) :: :ok | {:error, :already_exists}
   def attach_default_logger(opts \\ []) do
     level = Keyword.get(opts, :level, ExCEP.Config.get(:telemetry_log_level))
     handler_id = Keyword.get(opts, :id, "ex_cep-default-logger")
+    raw? = Keyword.get(opts, :raw, false)
+    max_raw_bytes = Keyword.get(opts, :max_raw_bytes, 512)
 
     :telemetry.attach_many(
       handler_id,
       @events,
       &__MODULE__.handle_event/4,
-      %{level: level}
+      %{level: level, raw?: raw?, max_raw_bytes: max_raw_bytes}
     )
   end
 
@@ -98,10 +338,85 @@ defmodule ExCEP.Telemetry do
     :telemetry.detach(handler_id)
   end
 
+  @doc """
+  Attaches a focused raw APDU wire hex logger for `[:ex_cep, :frame, :sent]` and
+  `[:ex_cep, :frame, :received]` events (without noisy request/heartbeat span logs).
+
+  ## Options
+  - `:level` - Logger level (default `:info`)
+  - `:id` - handler ID (default `"ex_cep-raw-frame-logger"`)
+  - `:max_raw_bytes` - max bytes to hex-dump per frame (default `512`, or `:infinity`)
+  """
+  @spec attach_raw_frame_logger(keyword()) :: :ok | {:error, :already_exists}
+  def attach_raw_frame_logger(opts \\ []) do
+    level = Keyword.get(opts, :level, :info)
+    handler_id = Keyword.get(opts, :id, "ex_cep-raw-frame-logger")
+    max_raw_bytes = Keyword.get(opts, :max_raw_bytes, 512)
+
+    :telemetry.attach_many(
+      handler_id,
+      [[:ex_cep, :frame, :sent], [:ex_cep, :frame, :received]],
+      &__MODULE__.handle_raw_frame/4,
+      %{level: level, max_raw_bytes: max_raw_bytes}
+    )
+  end
+
+  @doc "Detaches the raw APDU frame hex logger."
+  @spec detach_raw_frame_logger(String.t()) :: :ok | {:error, :not_found}
+  def detach_raw_frame_logger(handler_id \\ "ex_cep-raw-frame-logger") do
+    :telemetry.detach(handler_id)
+  end
+
   @doc false
-  def handle_event(event, measurements, metadata, %{level: level}) do
+  def handle_event(event, measurements, metadata, %{level: level} = cfg) do
+    raw? = Map.get(cfg, :raw?, false)
+    max_raw = Map.get(cfg, :max_raw_bytes, 512)
+    {raw_bin, clean_meta} = Map.pop(metadata, :raw)
+
     Logger.log(level, fn ->
-      "[ExCEP] #{Enum.join(event, ".")} measurements=#{inspect(measurements)} metadata=#{inspect(metadata)}"
+      base =
+        "[ExCEP] #{Enum.join(event, ".")} measurements=#{inspect(measurements)} metadata=#{inspect(clean_meta)}"
+
+      if raw? and is_binary(raw_bin) do
+        base <> "\n  raw(#{byte_size(raw_bin)}B): #{format_hex(raw_bin, max_raw)}"
+      else
+        base
+      end
     end)
+  end
+
+  @doc false
+  def handle_raw_frame(event, _measurements, metadata, %{level: level, max_raw_bytes: max_raw}) do
+    dir = if event == [:ex_cep, :frame, :sent], do: "TX", else: "RX"
+    {raw_bin, meta} = Map.pop(metadata, :raw)
+
+    if is_binary(raw_bin) do
+      Logger.log(level, fn ->
+        "[ExCEP #{dir}] channel=#{inspect(meta[:channel])} gw=#{meta[:gateway_id]} " <>
+          "fun=#{meta[:fun_name] || (meta[:auth?] && "AUTH") || "-"} mid=#{meta[:mid] || "-"} " <>
+          "signed?=#{meta[:signed?]} compressed?=#{meta[:compressed?]} wire=#{byte_size(raw_bin)}B\n" <>
+          "  HEX: #{format_hex(raw_bin, max_raw)}"
+      end)
+    end
+  end
+
+  defp format_hex(bin, :infinity) do
+    bin |> Base.encode16(case: :upper) |> chunk_hex()
+  end
+
+  defp format_hex(bin, max_bytes) when is_integer(max_bytes) and byte_size(bin) > max_bytes do
+    prefix = binary_part(bin, 0, max_bytes) |> Base.encode16(case: :upper) |> chunk_hex()
+    prefix <> " ... (truncated, total #{byte_size(bin)}B)"
+  end
+
+  defp format_hex(bin, _max_bytes) do
+    bin |> Base.encode16(case: :upper) |> chunk_hex()
+  end
+
+  defp chunk_hex(hex) do
+    hex
+    |> String.codepoints()
+    |> Enum.chunk_every(2)
+    |> Enum.map_join(" ", &Enum.join/1)
   end
 end

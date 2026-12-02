@@ -69,6 +69,7 @@ defmodule ExCEP.Crypto.CertTest do
 
       {:ok, expired_cert, _} =
         Cert.generate_cert(gw_priv,
+          issuer: ca_cert.subject,
           issuer_private_key: ca_priv,
           not_before: past,
           not_after: expired_end

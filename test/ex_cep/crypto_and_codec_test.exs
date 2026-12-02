@@ -111,6 +111,14 @@ defmodule ExCEP.CryptoAndCodecTest do
       all = frames1 ++ frames2
       assert Enum.map(all, & &1.asdu) == ["one", "two"]
     end
+
+    test "rejects empty or non-NUL-terminated 24-byte GatewayId on decode" do
+      empty_gw = <<0xEB, 0x90, 0xEB, 0x90, 0::16, 0, 0, 0::size(24 * 8)>>
+      assert {:error, :invalid_gateway_id} = Frame.decode(empty_gw)
+
+      no_nul_gw = <<0xEB, 0x90, 0xEB, 0x90, 0::16, 0, 0, String.duplicate("A", 24)::binary>>
+      assert {:error, :invalid_gateway_id} = Frame.decode(no_nul_gw)
+    end
   end
 
   describe "Binary Auth ASDU (Section 5)" do
@@ -160,10 +168,10 @@ defmodule ExCEP.CryptoAndCodecTest do
       {:ok, json} = DataAsdu.encode(asdu)
       {:ok, dec} = DataAsdu.decode(json)
 
-      assert dec.fun_name == "DataRead"
-      assert dec.node_id == "GW-01"
-      assert dec.cot == :request
-      assert dec.mid == "42"
+      assert dec.head.fun_name == "DataRead"
+      assert dec.head.node_id == "GW-01"
+      assert dec.head.cot == :request
+      assert dec.head.mid == "42"
       assert dec.data == %{"Devices" => []}
       assert DataAsdu.requires_signature?("CtrlCmd")
       refute DataAsdu.requires_signature?("Health")

@@ -18,7 +18,7 @@ defmodule ExCEP.Gateway.DualChannel do
 
   @doc "Connects both Management and Business channels."
   @spec connect(GenServer.server()) :: :ok | {:error, term()}
-  def connect(dual), do: GenServer.call(dual, :connect, 30_000)
+  def connect(dual), do: GenServer.call(dual, :connect, 65_000)
 
   @doc "Closes both channels."
   @spec close(GenServer.server()) :: :ok

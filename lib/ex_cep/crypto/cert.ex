@@ -172,6 +172,12 @@ defmodule ExCEP.Crypto.Cert do
       check_validity? and not valid_at?(cert, now) ->
         {:error, :certificate_expired_or_not_yet_valid}
 
+      match?(%__MODULE__{}, issuer) and check_validity? and not valid_at?(issuer, now) ->
+        {:error, :issuer_certificate_expired_or_not_yet_valid}
+
+      match?(%__MODULE__{}, issuer) and cert.issuer != issuer.subject ->
+        {:error, :issuer_subject_mismatch}
+
       true ->
         SM2.verify(cert.tbs_der, cert.signature, peer_public_key: issuer_pub, user_id: user_id)
     end
@@ -565,8 +571,10 @@ defmodule ExCEP.Crypto.Cert do
 
   defp normalize_private_scalar(_), do: {:error, :invalid_private_key_length}
 
+  @sm2_n 0xFFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFF7203DF6B21C6052B53BBF40939D54123
+
   defp validate_private_key(<<d::unsigned-big-256>> = raw)
-       when d >= 1 and d < 0xFFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFF7203DF6B21C6052B53BBF40939D54123 do
+       when d >= 1 and d < @sm2_n - 1 do
     {:ok, raw}
   end
 
@@ -594,8 +602,8 @@ defmodule ExCEP.Crypto.Cert do
   defp decode_sm2_signature(der) do
     with {:ok, 0x30, body, <<>>} <- decode_tlv(der),
          {:ok, [{0x02, r_bytes}, {0x02, s_bytes}]} <- decode_tlvs(body),
-         {:ok, r} when r > 0 <- decode_integer(r_bytes),
-         {:ok, s} when s > 0 <- decode_integer(s_bytes) do
+         {:ok, r} when r >= 1 and r < @sm2_n <- decode_integer(r_bytes),
+         {:ok, s} when s >= 1 and s < @sm2_n <- decode_integer(s_bytes) do
       {:ok, <<r::unsigned-big-256, s::unsigned-big-256>>}
     else
       _ -> {:error, :invalid_asn1_signature}
@@ -652,9 +660,10 @@ defmodule ExCEP.Crypto.Cert do
           <<y::binary-size(2), m::binary-size(2), d::binary-size(2), hh::binary-size(2),
             mm::binary-size(2), ss::binary-size(2), "Z">>}
        ) do
-    yi = String.to_integer(y)
-    year = if yi >= 50, do: 1900 + yi, else: 2000 + yi
-    build_utc_datetime(year, m, d, hh, mm, ss)
+    with {:ok, yi} <- parse_uint_digits(y) do
+      year = if yi >= 50, do: 1900 + yi, else: 2000 + yi
+      build_utc_datetime(year, m, d, hh, mm, ss)
+    end
   end
 
   # GeneralizedTime: YYYYMMDDHHMMSSZ
@@ -663,22 +672,28 @@ defmodule ExCEP.Crypto.Cert do
           <<y::binary-size(4), m::binary-size(2), d::binary-size(2), hh::binary-size(2),
             mm::binary-size(2), ss::binary-size(2), "Z">>}
        ) do
-    build_utc_datetime(String.to_integer(y), m, d, hh, mm, ss)
+    with {:ok, year} <- parse_uint_digits(y) do
+      build_utc_datetime(year, m, d, hh, mm, ss)
+    end
   end
 
   defp decode_asn1_time(_), do: {:error, :invalid_asn1_time}
 
   defp build_utc_datetime(year, m, d, hh, mm, ss) do
-    with {:ok, ndt} <-
-           NaiveDateTime.new(
-             year,
-             String.to_integer(m),
-             String.to_integer(d),
-             String.to_integer(hh),
-             String.to_integer(mm),
-             String.to_integer(ss)
-           ) do
+    with {:ok, mi} <- parse_uint_digits(m),
+         {:ok, di} <- parse_uint_digits(d),
+         {:ok, hhi} <- parse_uint_digits(hh),
+         {:ok, mmi} <- parse_uint_digits(mm),
+         {:ok, ssi} <- parse_uint_digits(ss),
+         {:ok, ndt} <- NaiveDateTime.new(year, mi, di, hhi, mmi, ssi) do
       DateTime.from_naive(ndt, "Etc/UTC")
+    end
+  end
+
+  defp parse_uint_digits(bin) do
+    case Integer.parse(bin) do
+      {n, ""} when n >= 0 -> {:ok, n}
+      _ -> {:error, :invalid_asn1_time}
     end
   end
 
@@ -733,13 +748,7 @@ defmodule ExCEP.Crypto.Cert do
   end
 
   defp maybe_verify_peer_with_ca(%__MODULE__{} = peer_cert, opts) do
-    ca =
-      cond do
-        c = Keyword.get(opts, :ca_cert) -> {:ok, c}
-        pem = Keyword.get(opts, :ca_cert_pem) -> parse_cert(pem)
-        file = Keyword.get(opts, :ca_cert_file) -> parse_cert_file(file)
-        true -> :none
-      end
+    ca = resolve_ca_cert(opts)
 
     case ca do
       :none ->
@@ -753,7 +762,32 @@ defmodule ExCEP.Crypto.Cert do
     end
   end
 
-  defp maybe_verify_peer_with_ca(_peer, _opts), do: :ok
+  defp maybe_verify_peer_with_ca(_peer, opts) do
+    case resolve_ca_cert(opts) do
+      :none -> :ok
+      {:ok, _} -> {:error, :ca_verification_requires_peer_cert}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp resolve_ca_cert(opts) do
+    cond do
+      match?(%__MODULE__{}, Keyword.get(opts, :ca_cert)) ->
+        {:ok, Keyword.get(opts, :ca_cert)}
+
+      is_binary(Keyword.get(opts, :ca_cert)) ->
+        parse_cert(Keyword.get(opts, :ca_cert))
+
+      pem = Keyword.get(opts, :ca_cert_pem) ->
+        parse_cert(pem)
+
+      file = Keyword.get(opts, :ca_cert_file) ->
+        parse_cert_file(file)
+
+      true ->
+        :none
+    end
+  end
 
   defp maybe_put(opts, _key, nil), do: opts
   defp maybe_put(opts, key, val), do: Keyword.put(opts, key, val)
@@ -854,6 +888,13 @@ defmodule ExCEP.Crypto.Cert do
   defp unwrap_bit_string(_), do: {:error, :invalid_bit_string}
 
   defp decode_integer(<<>>), do: {:error, :invalid_integer}
+
+  defp decode_integer(<<first, _::binary>>) when (first &&& 0x80) != 0,
+    do: {:error, :negative_integer}
+
+  defp decode_integer(<<first, _::binary>>) when (first &&& 0x80) != 0,
+    do: {:error, :negative_integer}
+
   defp decode_integer(bytes), do: {:ok, :binary.decode_unsigned(bytes)}
 
   defp decode_oid(<<first, rest::binary>>) do

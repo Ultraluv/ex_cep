@@ -29,23 +29,35 @@ defmodule ExCEP.Gateway.SubscriptionManager do
   def new, do: %__MODULE__{}
 
   @doc "Applies a `DataSubs` `Subs` list and returns `{updated_manager, resp_subs_list}`."
-  @spec apply_subscriptions(t(), [map()]) :: {t(), [map()]}
+  @spec apply_subscriptions(t(), term()) :: {t(), [map()]}
   def apply_subscriptions(%__MODULE__{} = mgr, subs_list) when is_list(subs_list) do
     {resp_list, final_mgr} =
-      Enum.map_reduce(subs_list, mgr, fn sub, acc_mgr ->
-        model = Map.get(sub, "Model", "")
-        services = Map.get(sub, "Services", [])
+      Enum.map_reduce(subs_list, mgr, fn
+        sub, acc_mgr when is_map(sub) ->
+          model = Map.get(sub, "Model", "")
 
-        {svc_resps, new_mgr} =
-          Enum.map_reduce(services, acc_mgr, fn svc, m ->
-            apply_service_sub(m, model, svc)
-          end)
+          services =
+            case Map.get(sub, "Services") do
+              l when is_list(l) -> l
+              _ -> []
+            end
 
-        {%{"Model" => model, "Services" => svc_resps}, new_mgr}
+          {svc_resps, new_mgr} =
+            Enum.map_reduce(services, acc_mgr, fn
+              svc, m when is_map(svc) -> apply_service_sub(m, model, svc)
+              _other, m -> {%{"Status" => "1"}, m}
+            end)
+
+          {%{"Model" => model, "Services" => svc_resps}, new_mgr}
+
+        _other, acc_mgr ->
+          {%{"Model" => "", "Services" => []}, acc_mgr}
       end)
 
     {final_mgr, resp_list}
   end
+
+  def apply_subscriptions(%__MODULE__{} = mgr, _other), do: {mgr, []}
 
   defp apply_service_sub(mgr, model, svc) do
     service_id = Map.get(svc, "ServiceId", "analog")

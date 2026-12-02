@@ -67,7 +67,7 @@ defmodule ExCEP.Gateway.FileTransfer do
         modify_time: modify_time
       )
 
-    with {:ok, %DataAsdu{fun_name: "FileSendResp", data: %{"Status" => "0"}}} <-
+    with {:ok, %DataAsdu{head: %{fun_name: "FileSendResp"}, data: %{"Status" => "0"}}} <-
            request_fn.(send_req) do
       result = stream_chunks(request_fn, node_id, cmd_id, content, chunk_size, :push)
 
@@ -101,19 +101,22 @@ defmodule ExCEP.Gateway.FileTransfer do
     stream_chunks(request_fn, node_id, cmd_id, content, chunk_size, :pull_serve)
   end
 
+  @max_file_size 16 * 1024 * 1024
+
+  @doc "Returns the maximum allowed transfer size in bytes (16 MiB)."
+  @spec max_file_size() :: pos_integer()
+  def max_file_size, do: @max_file_size
+
   @doc """
   Verifies reassembled file content against expected `FileCrc` and `FileSize` metadata.
   """
-  @spec verify_file(binary(), String.t(), non_neg_integer() | String.t()) ::
-          :ok | {:error, term()}
+  @spec verify_file(binary(), term(), term()) :: :ok | {:error, term()}
   def verify_file(content, expected_crc, expected_size) do
-    expected_size_int =
-      if is_binary(expected_size), do: String.to_integer(expected_size), else: expected_size
-
     actual_size = byte_size(content)
     actual_crc = :erlang.crc32(content)
 
-    with :ok <-
+    with {:ok, expected_size_int} <- parse_non_neg_int(expected_size),
+         :ok <-
            if(actual_size == expected_size_int,
              do: :ok,
              else: {:error, {:size_mismatch, actual_size, expected_size_int}}
@@ -127,12 +130,26 @@ defmodule ExCEP.Gateway.FileTransfer do
     end
   end
 
+  defp parse_non_neg_int(n) when is_integer(n) and n >= 0, do: {:ok, n}
+
+  defp parse_non_neg_int(s) when is_binary(s) do
+    case Integer.parse(s) do
+      {n, ""} when n >= 0 -> {:ok, n}
+      _ -> {:error, :invalid_file_size}
+    end
+  end
+
+  defp parse_non_neg_int(_), do: {:error, :invalid_file_size}
+
   @doc """
   Helper for `FileGet` receiver/reassembler state.
   Given a `FileGetResp` ASDU, creates an initial transfer accumulator map.
   """
   @spec init_pull_state(String.t(), DataAsdu.t()) :: {:ok, map()} | {:error, term()}
-  def init_pull_state(path, %DataAsdu{fun_name: "FileGetResp", data: %{"Status" => "0"} = d}) do
+  def init_pull_state(path, %DataAsdu{
+        head: %{fun_name: "FileGetResp"},
+        data: %{"Status" => "0"} = d
+      }) do
     {:ok,
      %{
        cmd_id: to_string(Map.get(d, "CmdId", "0")),
@@ -163,23 +180,43 @@ defmodule ExCEP.Gateway.FileTransfer do
     seg_str = to_string(Map.get(data, "FileSegNo", ""))
     b64 = Map.get(data, "Content", "")
     has_more? = Map.get(data, "Continue") == "1"
+    received_bytes = Map.get(xfer, :received_bytes, 0)
+    max_bytes = Map.get(xfer, :max_bytes, @max_file_size)
+
+    declared_limit =
+      case parse_non_neg_int(Map.get(xfer, :size)) do
+        {:ok, sz} when sz > 0 -> min(sz, max_bytes)
+        _ -> max_bytes
+      end
 
     with {seg_no, ""} when seg_no == expected_seg <- Integer.parse(seg_str),
+         true <- is_binary(b64),
          {:ok, raw} <- Base.decode64(b64) do
-      updated_chunks = [raw | xfer.chunks]
+      new_received = received_bytes + byte_size(raw)
 
-      if has_more? do
-        {:more,
-         xfer |> Map.put(:chunks, updated_chunks) |> Map.put(:next_seg_no, expected_seg + 1)}
-      else
-        content = updated_chunks |> Enum.reverse() |> IO.iodata_to_binary()
+      cond do
+        new_received > declared_limit ->
+          {:error, :file_format_error, {:file_too_large, new_received, declared_limit}}
 
-        case verify_file(content, xfer.crc, xfer.size) do
-          :ok -> {:done, content}
-          {:error, reason} -> {:error, :file_format_error, reason}
-        end
+        has_more? ->
+          {:more,
+           xfer
+           |> Map.put(:chunks, [raw | xfer.chunks])
+           |> Map.put(:received_bytes, new_received)
+           |> Map.put(:next_seg_no, expected_seg + 1)}
+
+        true ->
+          content = [raw | xfer.chunks] |> Enum.reverse() |> IO.iodata_to_binary()
+
+          case verify_file(content, xfer.crc, xfer.size) do
+            :ok -> {:done, content}
+            {:error, reason} -> {:error, :file_format_error, reason}
+          end
       end
     else
+      false ->
+        {:error, :data_format_error, :invalid_base64}
+
       :error ->
         {:error, :data_format_error, :invalid_base64}
 
@@ -201,7 +238,7 @@ defmodule ExCEP.Gateway.FileTransfer do
       )
 
       case request_fn.(trans) do
-        {:ok, %DataAsdu{fun_name: "FileDataTransResp", data: %{"Status" => "0"}}} ->
+        {:ok, %DataAsdu{head: %{fun_name: "FileDataTransResp"}, data: %{"Status" => "0"}}} ->
           {:cont, :ok}
 
         {:ok, %DataAsdu{data: data}} ->

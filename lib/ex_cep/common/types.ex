@@ -104,10 +104,11 @@ defmodule ExCEP.Common.Types do
   end
 
   @doc "Parses a protocol CRC32 hex string (`\"0x12345678\"`) to integer."
-  @spec parse_crc32_hex(String.t()) :: {:ok, non_neg_integer()} | {:error, :invalid_crc}
+  @spec parse_crc32_hex(term()) :: {:ok, non_neg_integer()} | {:error, :invalid_crc}
   def parse_crc32_hex("0x" <> hex), do: parse_hex_int(hex)
   def parse_crc32_hex("0X" <> hex), do: parse_hex_int(hex)
   def parse_crc32_hex(hex) when is_binary(hex), do: parse_hex_int(hex)
+  def parse_crc32_hex(_), do: {:error, :invalid_crc}
 
   defp parse_hex_int(hex) do
     case Integer.parse(hex, 16) do

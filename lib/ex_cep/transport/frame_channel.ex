@@ -27,7 +27,7 @@ defmodule ExCEP.Transport.FrameChannel do
       Telemetry.execute(
         [:ex_cep, :frame, :sent],
         %{bytes: byte_size(wire)},
-        %{gateway_id: gateway_id, channel: channel, auth?: true, signed?: signed?}
+        %{gateway_id: gateway_id, channel: channel, auth?: true, signed?: signed?, raw: wire}
       )
 
       :ok
@@ -50,8 +50,13 @@ defmodule ExCEP.Transport.FrameChannel do
 
       signed? =
         case Keyword.get(opts, :signed?) do
-          val when is_boolean(val) -> val
-          nil -> signer != nil and sign_control? and DataAsdu.requires_signature?(asdu.fun_name)
+          val when is_boolean(val) ->
+            val
+
+          nil ->
+            signer != nil and
+              (cipher != nil or
+                 (sign_control? and DataAsdu.requires_signature?(asdu.head.fun_name)))
         end
 
       frame = %Frame{
@@ -71,10 +76,11 @@ defmodule ExCEP.Transport.FrameChannel do
           %{
             gateway_id: gateway_id,
             channel: channel,
-            fun_name: asdu.fun_name,
-            mid: asdu.mid,
+            fun_name: asdu.head.fun_name,
+            mid: asdu.head.mid,
             compressed?: compressed?,
-            signed?: signed?
+            signed?: signed?,
+            raw: wire
           }
         )
 
@@ -101,7 +107,12 @@ defmodule ExCEP.Transport.FrameChannel do
         Telemetry.execute(
           [:ex_cep, :frame, :received],
           %{bytes: byte_size(frame.asdu)},
-          %{gateway_id: frame.gateway_id, auth?: frame.auth?, signed?: frame.signed?}
+          %{
+            gateway_id: frame.gateway_id,
+            auth?: frame.auth?,
+            signed?: frame.signed?,
+            raw: Frame.raw_wire(frame)
+          }
         )
 
         {:ok, frame, rest}

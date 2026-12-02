@@ -7,8 +7,10 @@ defmodule ExCEP.Common.Timestamp do
   @spec now() :: String.t()
   def now do
     ms = System.os_time(:millisecond)
-    {{y, mo, d}, {h, mi, s}} = :calendar.local_time()
-    millis = rem(abs(ms), 1000)
+    secs = Integer.floor_div(ms, 1000)
+    millis = Integer.mod(ms, 1000)
+    utc_dt = :calendar.gregorian_seconds_to_datetime(secs + 62_167_219_200)
+    {{y, mo, d}, {h, mi, s}} = :calendar.universal_time_to_local_time(utc_dt)
 
     :io_lib.format(
       "~4..0B-~2..0B-~2..0B ~2..0B:~2..0B:~2..0B.~3..0B",

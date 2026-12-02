@@ -68,7 +68,7 @@ defmodule ExCEP.AdvancedServicesTest do
         signer: c_signer,
         handler_opts: [
           on_asdu: fn _gw, asdu, _ch ->
-            if asdu.fun_name == "DataSpont", do: send(test_pid, {:spont, asdu})
+            if asdu.head.fun_name == "DataSpont", do: send(test_pid, {:spont, asdu})
           end
         ]
       )
@@ -112,7 +112,7 @@ defmodule ExCEP.AdvancedServicesTest do
 
     assert_receive {:spont,
                     %DataAsdu{
-                      cot: :spontaneous,
+                      head: %{cot: :spontaneous},
                       data: %{
                         "Devices" => [
                           %{
@@ -132,7 +132,7 @@ defmodule ExCEP.AdvancedServicesTest do
 
     assert_receive {:spont,
                     %DataAsdu{
-                      cot: :periodic,
+                      head: %{cot: :periodic},
                       data: %{"Devices" => [%{"DeviceId" => "INV-1", "TransCot" => "peroid"}]}
                     }},
                    1_000
@@ -197,7 +197,7 @@ defmodule ExCEP.AdvancedServicesTest do
     Process.sleep(50)
 
     # Auto-compressed GetModelResp roundtrip
-    {:ok, %DataAsdu{fun_name: "GetModelResp", data: %{"Models" => models_rx}}} =
+    {:ok, %DataAsdu{head: %{fun_name: "GetModelResp"}, data: %{"Models" => models_rx}}} =
       ControlClient.get_model(server, "GW-EDGE-01")
 
     assert length(models_rx) == 30
@@ -258,7 +258,7 @@ defmodule ExCEP.AdvancedServicesTest do
         handler_opts: [
           files: %{"/firmware/gw_v2.tar.gz" => firmware_pkg},
           on_asdu: fn gw_id, asdu, _ch ->
-            send(test_pid, {:mgmt_rx, gw_id, asdu.fun_name, asdu.data})
+            send(test_pid, {:mgmt_rx, gw_id, asdu.head.fun_name, asdu.data})
           end
         ]
       )
@@ -279,7 +279,7 @@ defmodule ExCEP.AdvancedServicesTest do
 
     # 2. Full Section 7.4.1 Device Upgrade workflow:
     # Cluster sends DeviceUpdateReq -> Gateway pulls package via FileGet -> Gateway reports DeviceUpdateResult
-    {:ok, %DataAsdu{fun_name: "DeviceUpdateResp", data: %{"Status" => "0"}}} =
+    {:ok, %DataAsdu{head: %{fun_name: "DeviceUpdateResp"}, data: %{"Status" => "0"}}} =
       ManagementClient.device_update(
         server,
         "GW-UPG-01",
@@ -300,7 +300,7 @@ defmodule ExCEP.AdvancedServicesTest do
     # Cluster sends DeviceGetLogReq -> receives File path -> pulls log tar.gz via FileGet
     {:ok,
      %DataAsdu{
-       fun_name: "DeviceGetLogResp",
+       head: %{fun_name: "DeviceGetLogResp"},
        data: %{"Status" => "0", "File" => %{"Path" => log_path}}
      }} =
       ManagementClient.device_get_log(server, "GW-UPG-01")

@@ -1,3 +1,25 @@
+defmodule ExCEP.Codec.DataAsdu.Head do
+  @moduledoc "TS2.2 Section 4.7 (Table 2) Data ASDU `Head` structure."
+
+  alias ExCEP.Common.Types
+
+  defstruct [
+    :fun_name,
+    :node_id,
+    :mid,
+    :timestamp,
+    cot: :request
+  ]
+
+  @type t :: %__MODULE__{
+          fun_name: String.t() | nil,
+          node_id: String.t() | nil,
+          cot: Types.cot(),
+          mid: String.t() | nil,
+          timestamp: String.t() | nil
+        }
+end
+
 defmodule ExCEP.Codec.DataAsdu do
   @moduledoc """
   JSON Data ASDU envelope codec per CSG CEP TS2.2 Section 4.7 (Table 2).
@@ -18,23 +40,13 @@ defmodule ExCEP.Codec.DataAsdu do
   ```
   """
 
+  alias ExCEP.Codec.DataAsdu.Head
   alias ExCEP.Common.{Timestamp, Types}
 
-  defstruct [
-    :fun_name,
-    :node_id,
-    :mid,
-    :timestamp,
-    cot: :request,
-    data: %{}
-  ]
+  defstruct head: %Head{}, data: %{}
 
   @type t :: %__MODULE__{
-          fun_name: String.t(),
-          node_id: String.t(),
-          cot: Types.cot(),
-          mid: String.t(),
-          timestamp: String.t(),
+          head: Head.t(),
           data: map()
         }
 
@@ -66,26 +78,30 @@ defmodule ExCEP.Codec.DataAsdu do
   @spec new(String.t(), String.t(), Types.cot(), map(), keyword()) :: t()
   def new(fun_name, node_id, cot \\ :request, data \\ %{}, opts \\ []) do
     %__MODULE__{
-      fun_name: fun_name,
-      node_id: node_id,
-      cot: cot,
-      mid: Keyword.get_lazy(opts, :mid, &Types.next_mid/0),
-      timestamp: Keyword.get_lazy(opts, :timestamp, &Timestamp.now/0),
+      head: %Head{
+        fun_name: fun_name,
+        node_id: node_id,
+        cot: cot,
+        mid: Keyword.get_lazy(opts, :mid, &Types.next_mid/0),
+        timestamp: Keyword.get_lazy(opts, :timestamp, &Timestamp.now/0)
+      },
       data: data
     }
   end
 
   @doc "Builds a response `%DataAsdu{}` mirroring the request's `Mid` and `NodeId`."
   @spec reply(t(), String.t(), map(), keyword()) :: t()
-  def reply(%__MODULE__{} = req, resp_fun_name, data \\ %{}, opts \\ []) do
+  def reply(%__MODULE__{head: %Head{} = req_head}, resp_fun_name, data \\ %{}, opts \\ []) do
     cot = Keyword.get(opts, :cot, :response)
 
     %__MODULE__{
-      fun_name: resp_fun_name,
-      node_id: Keyword.get(opts, :node_id, req.node_id),
-      cot: cot,
-      mid: req.mid,
-      timestamp: Keyword.get_lazy(opts, :timestamp, &Timestamp.now/0),
+      head: %Head{
+        fun_name: resp_fun_name,
+        node_id: Keyword.get(opts, :node_id, req_head.node_id),
+        cot: cot,
+        mid: req_head.mid,
+        timestamp: Keyword.get_lazy(opts, :timestamp, &Timestamp.now/0)
+      },
       data: data
     }
   end
@@ -98,16 +114,16 @@ defmodule ExCEP.Codec.DataAsdu do
 
   @doc "Encodes a `%DataAsdu{}` to JSON binary using `Jason`."
   @spec encode(t()) :: {:ok, binary()} | {:error, term()}
-  def encode(%__MODULE__{} = asdu) do
+  def encode(%__MODULE__{head: %Head{} = head, data: data}) do
     payload = %{
       "Head" => %{
-        "FunName" => asdu.fun_name,
-        "NodeId" => asdu.node_id,
-        "Cot" => Types.encode_cot(asdu.cot),
-        "Mid" => asdu.mid || Types.next_mid(),
-        "Timestamp" => asdu.timestamp || Timestamp.now()
+        "FunName" => head.fun_name,
+        "NodeId" => head.node_id,
+        "Cot" => Types.encode_cot(head.cot),
+        "Mid" => head.mid || Types.next_mid(),
+        "Timestamp" => head.timestamp || Timestamp.now()
       },
-      "Data" => asdu.data || %{}
+      "Data" => data || %{}
     }
 
     Jason.encode(payload)
@@ -132,11 +148,13 @@ defmodule ExCEP.Codec.DataAsdu do
 
       {:ok,
        %__MODULE__{
-         fun_name: fun_name,
-         node_id: node_id,
-         cot: Types.decode_cot(cot_str),
-         mid: mid,
-         timestamp: ts,
+         head: %Head{
+           fun_name: fun_name,
+           node_id: node_id,
+           cot: Types.decode_cot(cot_str),
+           mid: mid,
+           timestamp: ts
+         },
          data: data
        }}
     else

@@ -4,7 +4,10 @@ defmodule ExCEP.Transport.Socket do
   """
 
   @type transport :: :tcp | :tls
-  @type t :: {:tcp, :gen_tcp.socket()} | {:tls, :ssl.sslsocket()}
+  @type t ::
+          {:tcp, :gen_tcp.socket()} | {:tls, :ssl.sslsocket()} | {:tls_pending, :ssl.sslsocket()}
+
+  @default_tls_versions [:"tlsv1.2", :"tlsv1.3"]
 
   @spec connect(String.t() | :inet.ip_address(), :inet.port_number(), keyword()) ::
           {:ok, t()} | {:error, term()}
@@ -18,7 +21,11 @@ defmodule ExCEP.Transport.Socket do
     base_opts = [:binary, {:packet, :raw}, {:active, false}, {:keepalive, keepalive}] ++ inet_opts
 
     if is_list(tls_opts) do
-      case :ssl.connect(host_arg, port, base_opts ++ tls_opts, timeout) do
+      hardened_tls =
+        tls_opts
+        |> Keyword.put_new(:versions, @default_tls_versions)
+
+      case :ssl.connect(host_arg, port, base_opts ++ hardened_tls, timeout) do
         {:ok, sock} -> {:ok, {:tls, sock}}
         {:error, _} = err -> err
       end
@@ -70,9 +77,26 @@ defmodule ExCEP.Transport.Socket do
   end
 
   def accept({:tls, listen_sock}, timeout) do
-    with {:ok, transport_sock} <- :ssl.transport_accept(listen_sock, timeout),
-         {:ok, ssl_sock} <- :ssl.handshake(transport_sock, 10_000) do
-      {:ok, {:tls, ssl_sock}}
+    case :ssl.transport_accept(listen_sock, timeout) do
+      {:ok, transport_sock} -> {:ok, {:tls_pending, transport_sock}}
+      {:error, _} = err -> err
+    end
+  end
+
+  @doc "Completes a deferred server-side TLS handshake inside the session process."
+  @spec handshake(t(), timeout()) :: {:ok, t()} | {:error, term()}
+  def handshake(socket, timeout \\ 10_000)
+  def handshake({:tcp, _} = sock, _timeout), do: {:ok, sock}
+  def handshake({:tls, _} = sock, _timeout), do: {:ok, sock}
+
+  def handshake({:tls_pending, transport_sock}, timeout) do
+    case :ssl.handshake(transport_sock, timeout) do
+      {:ok, ssl_sock} ->
+        {:ok, {:tls, ssl_sock}}
+
+      {:error, _} = err ->
+        _ = :ssl.close(transport_sock)
+        err
     end
   end
 
@@ -91,18 +115,22 @@ defmodule ExCEP.Transport.Socket do
   @spec controlling_process(t(), pid()) :: :ok | {:error, term()}
   def controlling_process({:tcp, sock}, pid), do: :gen_tcp.controlling_process(sock, pid)
   def controlling_process({:tls, sock}, pid), do: :ssl.controlling_process(sock, pid)
+  def controlling_process({:tls_pending, sock}, pid), do: :ssl.controlling_process(sock, pid)
 
   @spec sockname(t()) :: {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, term()}
   def sockname({:tcp, sock}), do: :inet.sockname(sock)
   def sockname({:tls, sock}), do: :ssl.sockname(sock)
+  def sockname({:tls_pending, sock}), do: :ssl.sockname(sock)
 
   @spec peername(t()) :: {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, term()}
   def peername({:tcp, sock}), do: :inet.peername(sock)
   def peername({:tls, sock}), do: :ssl.peername(sock)
+  def peername({:tls_pending, sock}), do: :ssl.peername(sock)
 
   @spec close(t()) :: :ok
   def close({:tcp, sock}), do: :gen_tcp.close(sock)
   def close({:tls, sock}), do: :ssl.close(sock)
+  def close({:tls_pending, sock}), do: :ssl.close(sock)
 
   defp normalize_host(host) when is_binary(host) do
     cl = String.to_charlist(host)
