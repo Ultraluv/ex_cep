@@ -280,16 +280,67 @@ defmodule ExCEP.Telemetry do
     ]
   end
 
+  @context_key :ex_cep_telemetry_context
+
+  @doc """
+  Normalizes an optional caller-supplied `telemetry_context` map to flat scalar values.
+  """
+  @spec normalize_context(term()) :: map()
+  def normalize_context(ctx) when is_map(ctx) and not is_struct(ctx) do
+    for {k, v} <- ctx,
+        is_atom(k) or is_binary(k),
+        is_binary(v) or is_atom(v) or is_number(v) or is_boolean(v),
+        into: %{} do
+      {k, v}
+    end
+  end
+
+  def normalize_context(_), do: %{}
+
+  @doc """
+  Stores normalized `telemetry_context` in the current process for automatic merging
+  underneath native library metadata in `execute/3` and `span/3`.
+  """
+  @spec put_context(term()) :: map()
+  def put_context(ctx) do
+    normalized = normalize_context(ctx)
+
+    if map_size(normalized) == 0 do
+      Process.delete(@context_key)
+    else
+      Process.put(@context_key, normalized)
+    end
+
+    normalized
+  end
+
+  @doc "Merges `context` underneath `metadata` so native keys cannot be overwritten."
+  @spec merge_context(map() | nil, map()) :: map()
+  def merge_context(nil, metadata), do: metadata
+
+  def merge_context(context, metadata) when is_map(context) and map_size(context) == 0,
+    do: metadata
+
+  def merge_context(context, metadata) when is_map(context) and is_map(metadata),
+    do: Map.merge(context, metadata)
+
+  def merge_context(_, metadata), do: metadata
+
   @doc "Executes a telemetry event."
   @spec execute([atom()], map(), map()) :: :ok
   def execute(event, measurements \\ %{}, metadata \\ %{}) do
-    :telemetry.execute(event, measurements, metadata)
+    :telemetry.execute(event, measurements, merge_context(Process.get(@context_key), metadata))
   end
 
   @doc "Wraps an operation in `:telemetry.span/3`."
   @spec span([atom()], map(), (-> {term(), map()})) :: term()
   def span(event_prefix, start_metadata, fun) when is_function(fun, 0) do
-    :telemetry.span(event_prefix, start_metadata, fun)
+    ctx = Process.get(@context_key)
+
+    :telemetry.span(event_prefix, merge_context(ctx, start_metadata), fn ->
+      {result, stop_metadata} = fun.()
+      {result, merge_context(ctx, stop_metadata)}
+    end)
   end
 
   @doc """

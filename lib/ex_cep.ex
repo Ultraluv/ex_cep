@@ -42,7 +42,7 @@ defmodule ExCEP do
 
   @doc "Returns the current `ExCEP` package version string."
   @spec version() :: String.t()
-  def version, do: "0.1.0"
+  def version, do: "0.1.1"
 
   # ---------------------------------------------------------------------------
   # Cluster (Master) Server Facade

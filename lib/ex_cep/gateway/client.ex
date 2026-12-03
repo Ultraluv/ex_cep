@@ -142,6 +142,8 @@ defmodule ExCEP.Gateway.Client do
 
   @impl true
   def init(opts) do
+    Telemetry.put_context(Keyword.get(opts, :telemetry_context))
+
     params =
       case Keyword.get(opts, :params) do
         %ConnectionParams{} = p -> p

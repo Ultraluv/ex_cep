@@ -45,6 +45,7 @@ defmodule ExCEP.Gateway.ReconnectWorker do
 
   @impl true
   def init(opts) do
+    ExCEP.Telemetry.put_context(Keyword.get(opts, :telemetry_context))
     initial_backoff = Keyword.get(opts, :initial_backoff_ms, 500)
     max_backoff = Keyword.get(opts, :max_backoff_ms, 15_000)
 

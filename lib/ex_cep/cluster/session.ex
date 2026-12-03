@@ -95,6 +95,7 @@ defmodule ExCEP.Cluster.Session do
 
   @impl true
   def init(opts) do
+    Telemetry.put_context(Keyword.get(opts, :telemetry_context))
     handler_mod = Keyword.get(opts, :handler, DefaultHandler)
     handler_opts = Keyword.get(opts, :handler_opts, [])
     {:ok, handler_state} = handler_mod.init(handler_opts)

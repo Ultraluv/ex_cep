@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+### Added
+- Optional `telemetry_context: map()` metadata passthrough on `ExCEP.Gateway.Client`, `ExCEP.Gateway.ReconnectWorker`, `ExCEP.Gateway.DualChannel`, and `ExCEP.Cluster.Server` (propagated to `ExCEP.Cluster.Session`), merged underneath native library metadata in both `ExCEP.Telemetry.execute/3` and `ExCEP.Telemetry.span/3`.
+
 ## 0.1.0
 
 ### Added

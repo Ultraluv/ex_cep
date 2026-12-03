@@ -112,6 +112,7 @@ defmodule ExCEP.Cluster.Server do
 
   @impl true
   def init(opts) do
+    telemetry_context = Telemetry.put_context(Keyword.get(opts, :telemetry_context))
     channel = Keyword.get(opts, :channel, :business)
 
     default_port =
@@ -153,7 +154,8 @@ defmodule ExCEP.Cluster.Server do
           heartbeat_interval_ms:
             Keyword.get(opts, :heartbeat_interval_ms, Config.get(:heartbeat_interval_ms)),
           heartbeat_timeout_ms:
-            Keyword.get(opts, :heartbeat_timeout_ms, Config.get(:heartbeat_timeout_ms))
+            Keyword.get(opts, :heartbeat_timeout_ms, Config.get(:heartbeat_timeout_ms)),
+          telemetry_context: telemetry_context
         ]
 
         server_pid = self()

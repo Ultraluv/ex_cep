@@ -2,6 +2,18 @@
 
 Pure Elixir implementation of the **China Southern Power Grid (CSG) CEP** Edge Gateway Plug-and-Play Protocol (**TS2.2** — 第2部分第2篇：边缘网关即插即用接口及协议), with `Jason` JSON encoding, pure-Elixir **SM2/SM3** signing, `deflate`/zlib compression, and `:telemetry ~> 1.4` instrumentation.
 
+## Installation
+
+Add `ex_cep` to your `mix.exs` dependencies:
+
+```elixir
+def deps do
+  [
+    {:ex_cep, "~> 0.1.1"}
+  ]
+end
+```
+
 ## Architecture & Modules
 
 | Layer / Feature | Modules |
@@ -45,6 +57,12 @@ Pure Elixir implementation of the **China Southern Power Grid (CSG) CEP** Edge G
 :ok = ExCEP.disconnect(gw)
 :ok = ExCEP.stop_server(server)
 ```
+
+## Telemetry
+
+Attach the default logger with `ExCEP.Telemetry.attach_default_logger/1` or subscribe to `ExCEP.Telemetry.events/0`.
+
+Pass an optional flat scalar `telemetry_context: %{...}` map to `ExCEP.Gateway.Client`, `ExCEP.Gateway.ReconnectWorker`, `ExCEP.Gateway.DualChannel`, or `ExCEP.Cluster.Server` (propagated to `ExCEP.Cluster.Session`) to attach correlation fields (e.g. `channel_id`, `config_revision`) to all emitted events and spans without overwriting native library keys (`result`, `status`, `channel`, etc.).
 
 ## Running Tests & Demo
 
