@@ -618,6 +618,7 @@ defmodule ExCEP.Gateway.Client do
   defp drain_frames(state, decode_opts) do
     case Frame.decode_next(state.buffer, decode_opts) do
       {:ok, frame, rest} ->
+        FrameChannel.capture_received(state.socket, frame)
         state = handle_incoming_frame(frame, %{state | buffer: rest})
         drain_frames(state, decode_opts)
 
@@ -642,8 +643,7 @@ defmodule ExCEP.Gateway.Client do
       gateway_id: frame.gateway_id,
       channel: state.params.channel,
       compressed?: frame.compressed?,
-      signed?: frame.signed?,
-      raw: Frame.raw_wire(frame)
+      signed?: frame.signed?
     })
 
     case DataAsdu.decode(json) do

@@ -7,6 +7,7 @@ defmodule ExCEP.Telemetry do
   ### Transport / Frame
   - `[:ex_cep, :frame, :sent]`
   - `[:ex_cep, :frame, :received]`
+  - `[:ex_cep, :raw_frame]` (disabled by default, with authentication frames redacted)
   - `[:ex_cep, :frame, :decode_error]`
 
   ### Security & Heartbeat Watchdog
@@ -66,6 +67,7 @@ defmodule ExCEP.Telemetry do
   require Logger
 
   @events [
+    [:ex_cep, :raw_frame],
     [:ex_cep, :frame, :sent],
     [:ex_cep, :frame, :received],
     [:ex_cep, :frame, :decode_error],
@@ -365,7 +367,7 @@ defmodule ExCEP.Telemetry do
   ## Options
   - `:level` - Logger level (default from `ExCEP.Config.get(:telemetry_log_level)`)
   - `:id` - handler ID (default `"ex_cep-default-logger"`)
-  - `:raw` - when `true`, includes hex-encoded raw APDU wire bytes for frame events (default `false`)
+  - `:raw` - when `true`, includes hex from enabled raw frame telemetry (default `false`)
   - `:max_raw_bytes` - max wire bytes to hex-dump when `raw: true` (default `512`, or `:infinity`)
   """
   @spec attach_default_logger(keyword()) :: :ok | {:error, :already_exists}
@@ -375,9 +377,11 @@ defmodule ExCEP.Telemetry do
     raw? = Keyword.get(opts, :raw, false)
     max_raw_bytes = Keyword.get(opts, :max_raw_bytes, 512)
 
+    events = if raw?, do: @events, else: @events -- [[:ex_cep, :raw_frame]]
+
     :telemetry.attach_many(
       handler_id,
-      @events,
+      events,
       &__MODULE__.handle_event/4,
       %{level: level, raw?: raw?, max_raw_bytes: max_raw_bytes}
     )
@@ -390,8 +394,7 @@ defmodule ExCEP.Telemetry do
   end
 
   @doc """
-  Attaches a focused raw APDU wire hex logger for `[:ex_cep, :frame, :sent]` and
-  `[:ex_cep, :frame, :received]` events (without noisy request/heartbeat span logs).
+  Attaches a focused hex logger for enabled `[:ex_cep, :raw_frame]` events.
 
   ## Options
   - `:level` - Logger level (default `:info`)
@@ -406,7 +409,7 @@ defmodule ExCEP.Telemetry do
 
     :telemetry.attach_many(
       handler_id,
-      [[:ex_cep, :frame, :sent], [:ex_cep, :frame, :received]],
+      [[:ex_cep, :raw_frame]],
       &__MODULE__.handle_raw_frame/4,
       %{level: level, max_raw_bytes: max_raw_bytes}
     )
@@ -422,7 +425,8 @@ defmodule ExCEP.Telemetry do
   def handle_event(event, measurements, metadata, %{level: level} = cfg) do
     raw? = Map.get(cfg, :raw?, false)
     max_raw = Map.get(cfg, :max_raw_bytes, 512)
-    {raw_bin, clean_meta} = Map.pop(metadata, :raw)
+    {raw_bin, clean_meta} = Map.pop(metadata, :bytes)
+    clean_meta = if is_binary(raw_bin), do: clean_meta, else: metadata
 
     Logger.log(level, fn ->
       base =
@@ -437,18 +441,11 @@ defmodule ExCEP.Telemetry do
   end
 
   @doc false
-  def handle_raw_frame(event, _measurements, metadata, %{level: level, max_raw_bytes: max_raw}) do
-    dir = if event == [:ex_cep, :frame, :sent], do: "TX", else: "RX"
-    {raw_bin, meta} = Map.pop(metadata, :raw)
-
-    if is_binary(raw_bin) do
-      Logger.log(level, fn ->
-        "[ExCEP #{dir}] channel=#{inspect(meta[:channel])} gw=#{meta[:gateway_id]} " <>
-          "fun=#{meta[:fun_name] || (meta[:auth?] && "AUTH") || "-"} mid=#{meta[:mid] || "-"} " <>
-          "signed?=#{meta[:signed?]} compressed?=#{meta[:compressed?]} wire=#{byte_size(raw_bin)}B\n" <>
-          "  HEX: #{format_hex(raw_bin, max_raw)}"
-      end)
-    end
+  def handle_raw_frame(_event, measurements, metadata, %{level: level, max_raw_bytes: max_raw}) do
+    Logger.log(level, fn ->
+      preview = if metadata.redacted?, do: "[REDACTED]", else: format_hex(metadata.bytes, max_raw)
+      "[ExCEP #{metadata.direction}] wire=#{measurements.byte_size}B HEX: #{preview}"
+    end)
   end
 
   defp format_hex(bin, :infinity) do
@@ -469,5 +466,49 @@ defmodule ExCEP.Telemetry do
     |> String.codepoints()
     |> Enum.chunk_every(2)
     |> Enum.map_join(" ", &Enum.join/1)
+  end
+
+  @doc "Enables or disables raw frame telemetry for this library at runtime (default: false)."
+  def set_raw_frame(enabled) when is_boolean(enabled) do
+    :persistent_term.put({__MODULE__, :raw_frame}, enabled)
+  end
+
+  @doc "Enables raw frame telemetry while the given local capture process is alive."
+  def set_raw_frame_owner(owner) when is_pid(owner) and node(owner) == node() do
+    :persistent_term.put({__MODULE__, :raw_frame_owner}, owner)
+  end
+
+  def set_raw_frame_owner(nil) do
+    :persistent_term.erase({__MODULE__, :raw_frame_owner})
+    :ok
+  end
+
+  @doc false
+  def raw_frame_enabled? do
+    :persistent_term.get({__MODULE__, :raw_frame}, false) or
+      case :persistent_term.get({__MODULE__, :raw_frame_owner}, nil) do
+        nil -> false
+        pid -> Process.alive?(pid)
+      end
+  end
+
+  @doc false
+  def raw_frame(direction, transport, bytes, redacted?) do
+    if raw_frame_enabled?() do
+      event = [:ex_cep, :raw_frame]
+      measurements = %{byte_size: byte_size(bytes)}
+
+      metadata = %{
+        direction: direction,
+        transport: transport,
+        bytes: if(redacted?, do: :redacted, else: bytes),
+        redacted?: redacted?,
+        summary: nil
+      }
+
+      execute(event, measurements, metadata)
+    end
+
+    :ok
   end
 end

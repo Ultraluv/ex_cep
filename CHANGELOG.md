@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2
+
+### Added
+- Default-off, opt-in raw wire frame telemetry `[:ex_cep, :raw_frame]` controlled via `ExCEP.Telemetry.set_raw_frame/1` and `ExCEP.Telemetry.set_raw_frame_owner/1` (plus `attach_raw_frame_logger/1`), automatically redacting handshake and authentication frames (`bytes: :redacted, redacted?: true`) while merging `telemetry_context`.
+
 ## 0.1.1
 
 ### Added

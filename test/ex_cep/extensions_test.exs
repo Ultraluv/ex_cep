@@ -393,13 +393,19 @@ defmodule ExCEP.ExtensionsTest do
           [:ex_cep, :gateway, :request, :stop],
           [:ex_cep, :security, :rejected],
           [:ex_cep, :frame, :sent],
-          [:ex_cep, :frame, :received]
+          [:ex_cep, :frame, :received],
+          [:ex_cep, :raw_frame]
         ],
         fn event, meas, meta, _ -> send(test_pid, {:tel, event, meas, meta}) end,
         nil
       )
 
-      on_exit(fn -> :telemetry.detach(handler_id) end)
+      ExCEP.Telemetry.set_raw_frame_owner(self())
+
+      on_exit(fn ->
+        ExCEP.Telemetry.set_raw_frame_owner(nil)
+        :telemetry.detach(handler_id)
+      end)
 
       {c_pub, c_priv} = SM2.generate_keypair()
       {g_pub, g_priv} = SM2.generate_keypair()
@@ -430,12 +436,25 @@ defmodule ExCEP.ExtensionsTest do
                       %{fun_name: "DevAdd", status: :ok}}
                      when is_integer(dur) and dur >= 0
 
-      # Raw wire bytes start with 0xEB 0x90 0xEB 0x90
-      assert_receive {:tel, [:ex_cep, :frame, :sent], %{bytes: _},
-                      %{raw: <<0xEB, 0x90, 0xEB, 0x90, _::binary>>}}
+      assert_receive {:tel, [:ex_cep, :raw_frame], %{byte_size: size},
+                      %{direction: :tx, bytes: :redacted, redacted?: true}}
+                     when size > 0
 
-      assert_receive {:tel, [:ex_cep, :frame, :received], %{bytes: _},
-                      %{raw: <<0xEB, 0x90, 0xEB, 0x90, _::binary>>}}
+      assert_receive {:tel, [:ex_cep, :raw_frame], %{byte_size: size},
+                      %{direction: :rx, bytes: :redacted, redacted?: true}}
+                     when size > 0
+
+      assert_receive {:tel, [:ex_cep, :raw_frame], %{byte_size: _},
+                      %{direction: :tx, bytes: <<0xEB, 0x90, 0xEB, 0x90, _::binary>>}}
+
+      assert_receive {:tel, [:ex_cep, :raw_frame], %{byte_size: _},
+                      %{direction: :rx, bytes: <<0xEB, 0x90, 0xEB, 0x90, _::binary>>}}
+
+      assert_receive {:tel, [:ex_cep, :frame, :sent], _, summary}
+      refute Map.has_key?(summary, :raw)
+
+      assert_receive {:tel, [:ex_cep, :frame, :received], _, summary}
+      refute Map.has_key?(summary, :raw)
 
       # 2. Unsigned CtrlCmd triggers [:ex_cep, :security, :rejected]
       raw_ctrl =

@@ -24,10 +24,12 @@ defmodule ExCEP.Transport.FrameChannel do
          },
          {:ok, wire} <- Frame.encode(frame, signer: signer),
          :ok <- Socket.send(socket, wire) do
+      Telemetry.raw_frame(:tx, elem(socket, 0), wire, true)
+
       Telemetry.execute(
         [:ex_cep, :frame, :sent],
         %{bytes: byte_size(wire)},
-        %{gateway_id: gateway_id, channel: channel, auth?: true, signed?: signed?, raw: wire}
+        %{gateway_id: gateway_id, channel: channel, auth?: true, signed?: signed?}
       )
 
       :ok
@@ -70,6 +72,8 @@ defmodule ExCEP.Transport.FrameChannel do
       with {:ok, wire} <-
              Frame.encode(frame, signer: signer, cipher: cipher, deflate_mode: deflate_mode),
            :ok <- Socket.send(socket, wire) do
+        Telemetry.raw_frame(:tx, elem(socket, 0), wire, false)
+
         Telemetry.execute(
           [:ex_cep, :frame, :sent],
           %{bytes: byte_size(wire)},
@@ -79,8 +83,7 @@ defmodule ExCEP.Transport.FrameChannel do
             fun_name: asdu.head.fun_name,
             mid: asdu.head.mid,
             compressed?: compressed?,
-            signed?: signed?,
-            raw: wire
+            signed?: signed?
           }
         )
 
@@ -104,14 +107,15 @@ defmodule ExCEP.Transport.FrameChannel do
   defp do_recv_frame(socket, buffer, opts, deadline_ms) do
     case Frame.decode_next(buffer, opts) do
       {:ok, frame, rest} ->
+        capture_received(socket, frame, true)
+
         Telemetry.execute(
           [:ex_cep, :frame, :received],
           %{bytes: byte_size(frame.asdu)},
           %{
             gateway_id: frame.gateway_id,
             auth?: frame.auth?,
-            signed?: frame.signed?,
-            raw: Frame.raw_wire(frame)
+            signed?: frame.signed?
           }
         )
 
@@ -134,6 +138,13 @@ defmodule ExCEP.Transport.FrameChannel do
 
       {:error, _} = err ->
         err
+    end
+  end
+
+  @doc false
+  def capture_received(socket, frame, handshake? \\ false) do
+    if Telemetry.raw_frame_enabled?() do
+      Telemetry.raw_frame(:rx, elem(socket, 0), Frame.raw_wire(frame), handshake? or frame.auth?)
     end
   end
 

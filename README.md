@@ -9,7 +9,7 @@ Add `ex_cep` to your `mix.exs` dependencies:
 ```elixir
 def deps do
   [
-    {:ex_cep, "~> 0.1.1"}
+    {:ex_cep, "~> 0.1.2"}
   ]
 end
 ```
@@ -63,6 +63,8 @@ end
 Attach the default logger with `ExCEP.Telemetry.attach_default_logger/1` or subscribe to `ExCEP.Telemetry.events/0`.
 
 Pass an optional flat scalar `telemetry_context: %{...}` map to `ExCEP.Gateway.Client`, `ExCEP.Gateway.ReconnectWorker`, `ExCEP.Gateway.DualChannel`, or `ExCEP.Cluster.Server` (propagated to `ExCEP.Cluster.Session`) to attach correlation fields (e.g. `channel_id`, `config_revision`) to all emitted events and spans without overwriting native library keys (`result`, `status`, `channel`, etc.).
+
+Raw wire frame capture (`[:ex_cep, :raw_frame]`) is disabled by default (`false`). Enable on demand via `ExCEP.Telemetry.set_raw_frame(true)` or bind capture lifetime to a local sniffer process with `ExCEP.Telemetry.set_raw_frame_owner(pid)` (or attach the hex logger via `ExCEP.Telemetry.attach_raw_frame_logger/1`). Handshake and authentication frames are automatically redacted (`bytes: :redacted, redacted?: true`).
 
 ## Running Tests & Demo
 
