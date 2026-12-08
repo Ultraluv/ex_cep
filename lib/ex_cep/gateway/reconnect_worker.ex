@@ -48,8 +48,11 @@ defmodule ExCEP.Gateway.ReconnectWorker do
   def close(worker) do
     GenServer.stop(worker, :normal)
   catch
+    :exit, :noproc -> :ok
+    :exit, :normal -> :ok
     :exit, {:noproc, _} -> :ok
     :exit, {:normal, _} -> :ok
+    :exit, {:shutdown, _} -> :ok
   end
 
   @doc false

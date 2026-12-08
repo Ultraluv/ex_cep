@@ -86,8 +86,11 @@ defmodule ExCEP.Cluster.Session do
   def close(session) do
     GenServer.stop(session, :normal)
   catch
+    :exit, :noproc -> :ok
+    :exit, :normal -> :ok
     :exit, {:noproc, _} -> :ok
     :exit, {:normal, _} -> :ok
+    :exit, {:shutdown, _} -> :ok
   end
 
   # ---------------------------------------------------------------------------
