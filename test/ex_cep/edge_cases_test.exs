@@ -18,6 +18,21 @@ defmodule ExCEP.EdgeCasesTest do
   alias ExCEP.Model
   alias ExCEP.Model.{Point, Service}
 
+  defmodule DeadbandClusterHandler do
+    @behaviour ExCEP.Cluster.Handler
+    @impl true
+    def init(opts), do: {:ok, opts}
+
+    @impl true
+    def handle_asdu(_gw_id, asdu, _channel, state) do
+      if asdu.head.fun_name == "DataSpont" do
+        send(Keyword.fetch!(state, :test_pid), {:spont, asdu.data})
+      end
+
+      {:noreply, state}
+    end
+  end
+
   describe "SubscriptionManager defensive parsing" do
     test "handles malformed DataList, DeviceList, query_subs, and huge Period without crashing" do
       mgr = SubscriptionManager.new()
@@ -94,21 +109,6 @@ defmodule ExCEP.EdgeCasesTest do
   describe "ReportScheduler timer cap and deadband filtering" do
     test "huge Period does not crash ReportScheduler and deadband filters small drifts" do
       test_pid = self()
-
-      defmodule DeadbandClusterHandler do
-        @behaviour ExCEP.Cluster.Handler
-        @impl true
-        def init(opts), do: {:ok, opts}
-
-        @impl true
-        def handle_asdu(_gw_id, asdu, _channel, state) do
-          if asdu.head.fun_name == "DataSpont" do
-            send(Keyword.fetch!(state, :test_pid), {:spont, asdu.data})
-          end
-
-          {:noreply, state}
-        end
-      end
 
       {:ok, server} =
         Server.start_link(
