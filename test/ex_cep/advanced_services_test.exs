@@ -246,6 +246,24 @@ defmodule ExCEP.AdvancedServicesTest do
     assert {:ok, %{event: :app_abnormal_restart, severity: :critical}} = AlarmEvent.decode("5005")
     assert AlarmEvent.encode(:con_abnormal_restart) == "4006"
 
+    # Management alarm builders accept atom AlarmEvent names and auto-fill default Msg when nil
+    sys_a = ExCEP.Codec.Services.Management.sys_alarm("GW-01", :sys_cpu_high)
+    assert sys_a.data["Event"] == "1001"
+    assert sys_a.data["Msg"] == "cpu利用率超过阀值"
+
+    con_a = ExCEP.Codec.Services.Management.con_alarm("GW-01", "c1", :con_abnormal_restart)
+    assert con_a.data["Event"] == "4006"
+    assert con_a.data["Msg"] == "容器异常重启"
+
+    app_a = ExCEP.Codec.Services.Management.app_alarm("GW-01", "c1", "a1", :app_abnormal_restart)
+    assert app_a.data["Event"] == "5005"
+    assert app_a.data["Msg"] == "应用异常重启"
+
+    # Table 45: Data/Msg capped at 256 characters (UTF-8 safe)
+    long_msg = String.duplicate("警", 300)
+    capped = ExCEP.Codec.Services.Management.sys_alarm("GW-01", :sys_cpu_high, long_msg)
+    assert String.length(capped.data["Msg"]) == 256
+
     test_pid = self()
     firmware_pkg = :crypto.strong_rand_bytes(22_000)
     gw_log_tgz = :crypto.strong_rand_bytes(4_096)

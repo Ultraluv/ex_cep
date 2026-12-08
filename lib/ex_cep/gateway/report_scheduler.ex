@@ -15,17 +15,27 @@ defmodule ExCEP.Gateway.ReportScheduler do
 
   alias ExCEP.Common.{Timestamp, Types}
   alias ExCEP.Gateway.{Client, SubscriptionManager}
+  alias ExCEP.Model
+  alias ExCEP.Model.Point
+
+  # Erlang VM max Process.send_after/3 interval (2^32 - 1 ms, ~49.7 days)
+  @max_timer_ms 4_294_967_295
 
   defstruct [
     :client,
     :gateway_id,
     legacy_trans_cot: true,
-    # %{device_id => model}
+    periodic_trans_cot: "peroid",
+    # %{device_id => model_name}
     devices: %{},
+    # %{model_name => %ExCEP.Model{}} for optional deadband evaluation
+    models: %{},
     # %{{device_id, service_id, data_refer} => point_map}
     points: %{},
+    # %{{device_id, service_id, data_refer} => last_reported_value_str}
+    last_reported: %{},
     subscriptions: nil,
-    # %{{device_id, service_id} => timer_ref}
+    # %{{device_id, service_id} => {token, timer_ref}}
     timers: %{}
   ]
 
@@ -42,6 +52,15 @@ defmodule ExCEP.Gateway.ReportScheduler do
   @spec register_device(GenServer.server(), String.t(), String.t()) :: :ok
   def register_device(sched, device_id, model) do
     GenServer.call(sched, {:register_device, device_id, model})
+  end
+
+  @doc """
+  Registers a parsed `%ExCEP.Model{}` definition so spontaneous uploads honor
+  each point's TS2.1 `deadzonetype` (`"0"` relative / `"1"` absolute) and `deadzoneval`.
+  """
+  @spec register_model(GenServer.server(), Model.t()) :: :ok
+  def register_model(sched, %Model{} = model) do
+    GenServer.call(sched, {:register_model, model})
   end
 
   @doc "Applies a `DataSubs` `Subs` list and reschedules periodic timers."
@@ -72,11 +91,21 @@ defmodule ExCEP.Gateway.ReportScheduler do
 
   @impl true
   def init(opts) do
+    legacy_trans_cot = Keyword.get(opts, :legacy_trans_cot, true)
+
+    periodic_trans_cot =
+      case Keyword.get(opts, :compat) do
+        %ExCEP.Compat{periodic_trans_cot: cot} -> cot
+        _ -> if legacy_trans_cot, do: "peroid", else: "period"
+      end
+
     state = %__MODULE__{
       client: Keyword.fetch!(opts, :client),
       gateway_id: Keyword.get(opts, :gateway_id, "GW-001"),
-      legacy_trans_cot: Keyword.get(opts, :legacy_trans_cot, true),
+      legacy_trans_cot: legacy_trans_cot,
+      periodic_trans_cot: periodic_trans_cot,
       devices: Keyword.get(opts, :devices, %{}),
+      models: Keyword.get(opts, :models, %{}),
       subscriptions: SubscriptionManager.new()
     }
 
@@ -87,6 +116,10 @@ defmodule ExCEP.Gateway.ReportScheduler do
   def handle_call({:register_device, dev_id, model}, _from, state) do
     new_state = %{state | devices: Map.put(state.devices, dev_id, model)}
     {:reply, :ok, reschedule_timers(new_state)}
+  end
+
+  def handle_call({:register_model, %Model{model: name} = model}, _from, state) do
+    {:reply, :ok, %{state | models: Map.put(state.models, name, model)}}
   end
 
   def handle_call({:apply_subscriptions, subs_list}, _from, state) do
@@ -107,26 +140,29 @@ defmodule ExCEP.Gateway.ReportScheduler do
       "Quality" => Keyword.get(opts, :quality, Types.encode_quality(true, false))
     }
 
-    prev_val = get_in(state.points, [key, "Value"])
+    prev_reported = Map.get(state.last_reported, key)
     new_state = %{state | points: Map.put(state.points, key, point)}
 
-    if prev_val != val_str do
+    new_state =
       case Map.get(new_state.devices, dev_id) do
         nil ->
-          :ok
+          new_state
 
-        model ->
-          if SubscriptionManager.should_report_spont?(
-               new_state.subscriptions,
-               model,
-               svc_id,
-               dev_id,
-               ref
-             ) do
+        model_name ->
+          if value_changed?(new_state.models, model_name, svc_id, ref, prev_reported, val_str) and
+               SubscriptionManager.should_report_spont?(
+                 new_state.subscriptions,
+                 model_name,
+                 svc_id,
+                 dev_id,
+                 ref
+               ) do
             send_spont(new_state, dev_id, svc_id, "spont", [point], :spontaneous)
+            %{new_state | last_reported: Map.put(new_state.last_reported, key, val_str)}
+          else
+            new_state
           end
       end
-    end
 
     {:reply, :ok, new_state}
   end
@@ -174,11 +210,15 @@ defmodule ExCEP.Gateway.ReportScheduler do
 
     timers =
       for {dev_id, model} <- state.devices,
-          svc_id <- ["analog", "discrete", "accumulator"],
+          svc_id <-
+            Enum.uniq(
+              ["analog", "discrete", "accumulator"] ++
+                SubscriptionManager.subscribed_services(state.subscriptions, model, dev_id)
+            ),
           rule = SubscriptionManager.resolve(state.subscriptions, model, svc_id, dev_id),
           rule != nil and rule.period_sec > 0,
           into: %{} do
-        period_ms = rule.period_sec * 1_000
+        period_ms = min(rule.period_sec * 1_000, @max_timer_ms)
         token = make_ref()
 
         tref =
@@ -192,6 +232,19 @@ defmodule ExCEP.Gateway.ReportScheduler do
       end
 
     %{state | timers: timers}
+  end
+
+  defp value_changed?(_models, _model_name, _svc_id, _ref, nil, _new_str), do: true
+
+  defp value_changed?(models, model_name, svc_id, ref, prev_str, new_str) do
+    with %Model{} = model <- Map.get(models, model_name),
+         {:ok, %Point{} = pt_def} <- Model.find_point(model, svc_id, ref),
+         {old_num, ""} <- Float.parse(String.trim(prev_str)),
+         {new_num, ""} <- Float.parse(String.trim(new_str)) do
+      Point.exceeds_deadband?(pt_def, old_num, new_num)
+    else
+      _ -> prev_str != new_str
+    end
   end
 
   defp do_periodic_upload(state, dev_id, svc_id) do
@@ -213,8 +266,7 @@ defmodule ExCEP.Gateway.ReportScheduler do
               |> Enum.map(fn {_k, pt} -> pt end)
 
             if points != [] do
-              trans_cot = if state.legacy_trans_cot, do: "peroid", else: "period"
-              send_spont(state, dev_id, svc_id, trans_cot, points, :periodic)
+              send_spont(state, dev_id, svc_id, state.periodic_trans_cot, points, :periodic)
             end
         end
     end

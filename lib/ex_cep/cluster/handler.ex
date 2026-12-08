@@ -35,6 +35,7 @@ defmodule ExCEP.Cluster.DefaultHandler do
   defstruct [
     :on_asdu,
     :on_file_received,
+    compat: %ExCEP.Compat{},
     files: %{},
     file_transfers: %{}
   ]
@@ -47,6 +48,7 @@ defmodule ExCEP.Cluster.DefaultHandler do
      %__MODULE__{
        on_asdu: Keyword.get(opts, :on_asdu),
        on_file_received: Keyword.get(opts, :on_file_received),
+       compat: Keyword.get(opts, :compat, %ExCEP.Compat{}),
        files: Keyword.get(opts, :files, %{})
      }}
   end
@@ -78,7 +80,7 @@ defmodule ExCEP.Cluster.DefaultHandler do
 
   defp dispatch(_gw, %DataAsdu{head: %{fun_name: "DevDel"}} = req, state) do
     results = ok_device_results(req.data)
-    {:reply, Business.dev_del_resp(req, results), state}
+    {:reply, Business.dev_del_resp(req, results, compat: state.compat), state}
   end
 
   defp dispatch(_gw, %DataAsdu{head: %{fun_name: "DataSpont"}} = req, state) do

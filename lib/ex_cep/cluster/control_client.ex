@@ -34,7 +34,7 @@ defmodule ExCEP.Cluster.ControlClient do
   end
 
   def read_parameters(server, gateway_id, devices, opts \\ []) when is_list(devices) do
-    Server.request(server, gateway_id, Business.para_read(gateway_id, devices), opts)
+    Server.request(server, gateway_id, Business.para_read(gateway_id, devices, opts), opts)
   end
 
   def get_topo_files(server, gateway_id, opts \\ []) do

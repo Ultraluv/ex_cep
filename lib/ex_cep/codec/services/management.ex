@@ -10,7 +10,7 @@ defmodule ExCEP.Codec.Services.Management do
 
   alias ExCEP.Codec.DataAsdu
   alias ExCEP.Codec.Services.Common
-  alias ExCEP.Common.Timestamp
+  alias ExCEP.Common.{AlarmEvent, Timestamp}
 
   # ---------------------------------------------------------------------------
   # 7.2 / 7.3 Time Sync & Time Read
@@ -120,7 +120,8 @@ defmodule ExCEP.Codec.Services.Management do
   end
 
   def sys_alarm(node_id, event_code, msg \\ nil, opts \\ []) do
-    data = %{"Event" => to_string(event_code)} |> maybe_put("Msg", msg)
+    {code, resolved_msg} = resolve_alarm(event_code, msg)
+    data = %{"Event" => code} |> maybe_put("Msg", resolved_msg)
     DataAsdu.new("SysAlarm", node_id, :spontaneous, data, opts)
   end
 
@@ -193,9 +194,11 @@ defmodule ExCEP.Codec.Services.Management do
     do: DataAsdu.reply(req, "ConSetConfigResp", Common.status_payload(%{}, result, opts))
 
   def con_alarm(node_id, container, event_code, msg \\ nil, opts \\ []) do
+    {code, resolved_msg} = resolve_alarm(event_code, msg)
+
     data =
-      %{"Container" => container, "Event" => to_string(event_code)}
-      |> maybe_put("Msg", msg)
+      %{"Container" => container, "Event" => code}
+      |> maybe_put("Msg", resolved_msg)
 
     DataAsdu.new("ConAlarm", node_id, :spontaneous, data, opts)
   end
@@ -351,9 +354,11 @@ defmodule ExCEP.Codec.Services.Management do
     do: DataAsdu.reply(req, "AppSetConfigResp", Common.status_payload(%{}, result, opts))
 
   def app_alarm(node_id, container, app, event_code, msg \\ nil, opts \\ []) do
+    {code, resolved_msg} = resolve_alarm(event_code, msg)
+
     data =
-      %{"Container" => container, "App" => app, "Event" => to_string(event_code)}
-      |> maybe_put("Msg", msg)
+      %{"Container" => container, "App" => app, "Event" => code}
+      |> maybe_put("Msg", resolved_msg)
 
     DataAsdu.new("AppAlarm", node_id, :spontaneous, data, opts)
   end
@@ -391,6 +396,24 @@ defmodule ExCEP.Codec.Services.Management do
   def app_get_log_resp(%DataAsdu{} = req, result, opts \\ []) do
     base = maybe_put(%{}, "File", Keyword.get(opts, :file))
     DataAsdu.reply(req, "AppGetLogResp", Common.status_payload(base, result, opts))
+  end
+
+  defp resolve_alarm(event_code, msg) do
+    code = AlarmEvent.encode(event_code)
+
+    resolved_msg =
+      cond do
+        is_binary(msg) and msg != "" ->
+          String.slice(msg, 0, 256)
+
+        true ->
+          case AlarmEvent.decode(code) do
+            {:ok, %{description: desc}} -> String.slice(desc, 0, 256)
+            {:error, :unknown_alarm_code} -> nil
+          end
+      end
+
+    {code, resolved_msg}
   end
 
   defp maybe_put(map, _k, nil), do: map

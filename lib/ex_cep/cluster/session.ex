@@ -25,6 +25,7 @@ defmodule ExCEP.Cluster.Session do
     :master_name,
     :local_ip,
     :signer,
+    :signer_resolver,
     :cipher,
     :authenticator,
     :handler_mod,
@@ -69,7 +70,7 @@ defmodule ExCEP.Cluster.Session do
   @doc "Sends a `%DataAsdu{}` request from the Cluster to this Gateway and awaits its response."
   @spec request(pid(), DataAsdu.t(), keyword()) :: {:ok, DataAsdu.t()} | {:error, term()}
   def request(session, %DataAsdu{} = asdu, opts \\ []) do
-    timeout = Keyword.get(opts, :timeout, 10_000)
+    timeout = Keyword.get(opts, :timeout, ExCEP.Config.get(:request_timeout_ms))
     GenServer.call(session, {:request, asdu, opts, timeout}, timeout + 1_000)
   end
 
@@ -107,6 +108,7 @@ defmodule ExCEP.Cluster.Session do
       master_name: Keyword.get(opts, :master_name, "ExCEP-Cluster"),
       local_ip: Keyword.get(opts, :local_ip),
       signer: Keyword.get(opts, :signer),
+      signer_resolver: Keyword.get(opts, :signer_resolver),
       cipher: Keyword.get(opts, :cipher),
       compat: Keyword.get(opts, :compat, %ExCEP.Compat{}),
       authenticator: Keyword.get(opts, :authenticator),
@@ -125,31 +127,37 @@ defmodule ExCEP.Cluster.Session do
   end
 
   defp finalize_session_open(state, gateway_id, gateway_name, rest_buf) do
-    send(state.server, {:session_authenticated, self(), gateway_id, state.channel})
+    case Socket.setopts(state.socket, active: :once) do
+      :ok ->
+        send(state.server, {:session_authenticated, self(), gateway_id, state.channel})
 
-    Telemetry.execute([:ex_cep, :cluster, :session, :authenticated], %{}, %{
-      gateway_id: gateway_id,
-      gateway_name: gateway_name,
-      channel: state.channel
-    })
+        Telemetry.execute([:ex_cep, :cluster, :session, :authenticated], %{}, %{
+          gateway_id: gateway_id,
+          gateway_name: gateway_name,
+          channel: state.channel
+        })
 
-    :ok = Socket.setopts(state.socket, active: :once)
-    timer = schedule_heartbeat(state.heartbeat_interval_ms)
-    now = System.monotonic_time(:millisecond)
+        timer = schedule_heartbeat(state.heartbeat_interval_ms)
+        now = System.monotonic_time(:millisecond)
 
-    new_state = %{
-      state
-      | gateway_id: gateway_id,
-        gateway_name: gateway_name,
-        buffer: rest_buf,
-        authenticated?: true,
-        heartbeat_timer: timer,
-        last_activity_ms: now,
-        last_rx_ms: now
-    }
+        new_state = %{
+          state
+          | gateway_id: gateway_id,
+            gateway_name: gateway_name,
+            buffer: rest_buf,
+            authenticated?: true,
+            heartbeat_timer: timer,
+            last_activity_ms: now,
+            last_rx_ms: now
+        }
 
-    new_state = if rest_buf != <<>>, do: process_buffer(new_state), else: new_state
-    {:noreply, new_state}
+        new_state = if rest_buf != <<>>, do: process_buffer(new_state), else: new_state
+        {:noreply, new_state}
+
+      {:error, _reason} ->
+        Socket.close(state.socket)
+        {:stop, :normal, %{state | socket: nil}}
+    end
   end
 
   @impl true
@@ -183,35 +191,40 @@ defmodule ExCEP.Cluster.Session do
   def handle_call({:pull_file, remote_path, opts, timeout}, from, state) do
     gw_id = state.gateway_id || Keyword.get(opts, :node_id, "GW-001")
     cmd_id = to_string(Keyword.get_lazy(opts, :cmd_id, &Types.next_uint32_id/0))
-    asdu = Common.file_get(gw_id, remote_path, cmd_id: cmd_id)
 
-    Telemetry.execute([:ex_cep, :file_transfer, :start], %{}, %{
-      direction: :pull,
-      path: remote_path,
-      cmd_id: cmd_id,
-      gateway_id: gw_id
-    })
+    if Map.has_key?(state.active_pulls, cmd_id) do
+      {:reply, {:error, :duplicate_cmd_id}, state}
+    else
+      asdu = Common.file_get(gw_id, remote_path, cmd_id: cmd_id)
 
-    case send_data_frame(state, gw_id, asdu, opts) do
-      :ok ->
-        tref = Process.send_after(self(), {:pull_timeout, cmd_id}, timeout)
+      Telemetry.execute([:ex_cep, :file_transfer, :start], %{}, %{
+        direction: :pull,
+        path: remote_path,
+        cmd_id: cmd_id,
+        gateway_id: gw_id
+      })
 
-        pull = %{
-          from: from,
-          tref: tref,
-          path: remote_path,
-          mid: asdu.head.mid,
-          stage: :await_brief,
-          crc: nil,
-          size: nil,
-          chunks: []
-        }
+      case send_data_frame(state, gw_id, asdu, opts) do
+        :ok ->
+          tref = Process.send_after(self(), {:pull_timeout, cmd_id}, timeout)
 
-        {:noreply,
-         %{touch_activity(state) | active_pulls: Map.put(state.active_pulls, cmd_id, pull)}}
+          pull = %{
+            from: from,
+            tref: tref,
+            path: remote_path,
+            mid: asdu.head.mid,
+            stage: :await_brief,
+            crc: nil,
+            size: nil,
+            chunks: []
+          }
 
-      {:error, _} = err ->
-        {:reply, err, state}
+          {:noreply,
+           %{touch_activity(state) | active_pulls: Map.put(state.active_pulls, cmd_id, pull)}}
+
+        {:error, _} = err ->
+          {:reply, err, state}
+      end
     end
   end
 
@@ -336,15 +349,26 @@ defmodule ExCEP.Cluster.Session do
   # ---------------------------------------------------------------------------
 
   defp perform_server_auth(state) do
-    verify_opts = [
-      timeout: state.auth_timeout_ms,
-      signer: state.signer,
-      verify_signature: state.signer != nil
-    ]
+    initial_verify_opts =
+      if is_function(state.signer_resolver, 1) do
+        [timeout: state.auth_timeout_ms, verify_signature: false]
+      else
+        [
+          timeout: state.auth_timeout_ms,
+          signer: state.signer,
+          verify_signature: state.signer != nil
+        ]
+      end
 
     with {:ok, %Frame{auth?: true, gateway_id: gw_id, asdu: req_bin} = req_frame, rest1} <-
-           FrameChannel.recv_frame(state.socket, <<>>, verify_opts),
-         :ok <- AuthAsdu.verify_embedded_signature(req_frame, state.signer),
+           FrameChannel.recv_frame(state.socket, <<>>, initial_verify_opts),
+         {:ok, signer} <- resolve_gateway_signer(state, gw_id),
+         :ok <-
+           if(is_function(state.signer_resolver, 1),
+             do: Frame.verify_signature(req_frame, signer),
+             else: :ok
+           ),
+         :ok <- AuthAsdu.verify_embedded_signature(req_frame, signer),
          {:ok, %AuthAsdu.Request{r1: r1, gateway_name: gw_name} = auth_req} <-
            AuthAsdu.decode(req_bin),
          :ok <- run_authenticator(state.authenticator, gw_id, auth_req),
@@ -358,20 +382,49 @@ defmodule ExCEP.Cluster.Session do
          },
          :ok <-
            FrameChannel.send_auth(state.socket, gw_id, resp,
-             signer: state.signer,
-             signed?: state.signer != nil,
+             signer: signer,
+             signed?: signer != nil,
+             auth_signature_mode: state.compat.auth_signature_mode,
              channel: state.channel
            ),
+         confirm_verify_opts = [
+           timeout: state.auth_timeout_ms,
+           signer: signer,
+           verify_signature: signer != nil
+         ],
          {:ok, %Frame{auth?: true, gateway_id: ^gw_id, asdu: confirm_bin} = confirm_frame, rest2} <-
-           FrameChannel.recv_frame(state.socket, rest1, verify_opts),
-         :ok <- AuthAsdu.verify_embedded_signature(confirm_frame, state.signer),
+           FrameChannel.recv_frame(state.socket, rest1, confirm_verify_opts),
+         :ok <- AuthAsdu.verify_embedded_signature(confirm_frame, signer),
          {:ok, %AuthAsdu.Confirm{r2: ^r2}} <- AuthAsdu.decode(confirm_bin) do
-      {:ok, gw_id, gw_name, rest2}
+      {:ok, gw_id, gw_name, rest2, signer}
     else
       {:ok, %AuthAsdu.Confirm{}} -> {:error, :r2_mismatch}
       {:ok, %Frame{auth?: false}, _} -> {:error, :unexpected_non_auth_frame}
       {:error, _} = err -> err
       other -> {:error, {:auth_handshake_error, other}}
+    end
+  end
+
+  defp resolve_gateway_signer(%{signer_resolver: nil, signer: signer}, _gw_id), do: {:ok, signer}
+
+  defp resolve_gateway_signer(%{signer_resolver: resolver, compat: compat} = state, gw_id)
+       when is_function(resolver, 1) do
+    case resolver.(gw_id) do
+      {:ok, signer} ->
+        {:ok, ExCEP.Compat.apply_signer(signer, compat)}
+
+      {:error, reason} ->
+        Telemetry.execute([:ex_cep, :security, :rejected], %{}, %{
+          role: :cluster,
+          gateway_id: gw_id,
+          channel: state.channel,
+          reason: reason
+        })
+
+        {:error, reason}
+
+      signer ->
+        {:ok, ExCEP.Compat.apply_signer(signer, compat)}
     end
   end
 
@@ -546,37 +599,55 @@ defmodule ExCEP.Cluster.Session do
   defp handle_pull_data_trans(gw_id, cmd_id, asdu, state) do
     pull = Map.fetch!(state.active_pulls, cmd_id)
 
-    case FileTransfer.append_segment(pull, asdu) do
-      {:more, updated} ->
-        _ = send_data_frame(state, gw_id, Common.file_data_trans_resp(asdu, :ok), [])
-        %{state | active_pulls: Map.put(state.active_pulls, cmd_id, updated)}
+    if Map.get(pull, :stage) != :receiving do
+      Process.cancel_timer(pull.tref)
 
-      {:done, content} ->
-        Process.cancel_timer(pull.tref)
-        _ = send_data_frame(state, gw_id, Common.file_data_trans_resp(asdu, :ok), [])
-        GenServer.reply(pull.from, {:ok, content})
-
-        Telemetry.execute(
-          [:ex_cep, :file_transfer, :stop],
-          %{file_size: byte_size(content)},
-          %{direction: :pull, path: pull.path, cmd_id: cmd_id, status: :ok}
+      _ =
+        send_data_frame(
+          state,
+          gw_id,
+          Common.file_data_trans_resp(
+            asdu,
+            {:error, :data_format_error, "FileDataTrans received before FileGetResp"}
+          ),
+          []
         )
 
-        %{state | active_pulls: Map.delete(state.active_pulls, cmd_id)}
+      GenServer.reply(pull.from, {:error, :unexpected_file_data_before_resp})
+      %{state | active_pulls: Map.delete(state.active_pulls, cmd_id)}
+    else
+      case FileTransfer.append_segment(pull, asdu) do
+        {:more, updated} ->
+          _ = send_data_frame(state, gw_id, Common.file_data_trans_resp(asdu, :ok), [])
+          %{state | active_pulls: Map.put(state.active_pulls, cmd_id, updated)}
 
-      {:error, code, reason} ->
-        Process.cancel_timer(pull.tref)
+        {:done, content} ->
+          Process.cancel_timer(pull.tref)
+          _ = send_data_frame(state, gw_id, Common.file_data_trans_resp(asdu, :ok), [])
+          GenServer.reply(pull.from, {:ok, content})
 
-        _ =
-          send_data_frame(
-            state,
-            gw_id,
-            Common.file_data_trans_resp(asdu, {:error, code, inspect(reason)}),
-            []
+          Telemetry.execute(
+            [:ex_cep, :file_transfer, :stop],
+            %{file_size: byte_size(content)},
+            %{direction: :pull, path: pull.path, cmd_id: cmd_id, status: :ok}
           )
 
-        GenServer.reply(pull.from, {:error, reason})
-        %{state | active_pulls: Map.delete(state.active_pulls, cmd_id)}
+          %{state | active_pulls: Map.delete(state.active_pulls, cmd_id)}
+
+        {:error, code, reason} ->
+          Process.cancel_timer(pull.tref)
+
+          _ =
+            send_data_frame(
+              state,
+              gw_id,
+              Common.file_data_trans_resp(asdu, {:error, code, inspect(reason)}),
+              []
+            )
+
+          GenServer.reply(pull.from, {:error, reason})
+          %{state | active_pulls: Map.delete(state.active_pulls, cmd_id)}
+      end
     end
   end
 
@@ -611,8 +682,8 @@ defmodule ExCEP.Cluster.Session do
   defp start_session_after_handshake(state) do
     if state.require_auth do
       case perform_server_auth(state) do
-        {:ok, gateway_id, gateway_name, rest_buf} ->
-          finalize_session_open(state, gateway_id, gateway_name, rest_buf)
+        {:ok, gateway_id, gateway_name, rest_buf, signer} ->
+          finalize_session_open(%{state | signer: signer}, gateway_id, gateway_name, rest_buf)
 
         {:error, reason} ->
           Logger.warning("[ExCEP.Cluster.Session] Auth failed: #{inspect(reason)}")

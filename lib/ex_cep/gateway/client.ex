@@ -73,7 +73,7 @@ defmodule ExCEP.Gateway.Client do
   @spec request(GenServer.server(), DataAsdu.t(), keyword()) ::
           {:ok, DataAsdu.t()} | {:error, term()}
   def request(client, %DataAsdu{} = asdu, opts \\ []) do
-    timeout = Keyword.get(opts, :timeout, 10_000)
+    timeout = Keyword.get(opts, :timeout, ExCEP.Config.get(:request_timeout_ms))
     enqueued_at = System.monotonic_time()
     GenServer.call(client, {:request, asdu, opts, timeout, enqueued_at}, timeout + 1_000)
   end
@@ -389,26 +389,32 @@ defmodule ExCEP.Gateway.Client do
   def handle_call({:pull_file, remote_path, opts, timeout}, from, state) do
     gw_id = state.params.gateway_id
     cmd_id = to_string(Keyword.get_lazy(opts, :cmd_id, &Types.next_uint32_id/0))
-    asdu = Common.file_get(gw_id, remote_path, cmd_id: cmd_id)
 
-    case send_data_frame(state, asdu, opts) do
-      :ok ->
-        tref = Process.send_after(self(), {:pull_timeout, cmd_id}, timeout)
+    if Map.has_key?(state.active_pulls, cmd_id) do
+      {:reply, {:error, :duplicate_cmd_id}, state}
+    else
+      asdu = Common.file_get(gw_id, remote_path, cmd_id: cmd_id)
 
-        pull = %{
-          from: from,
-          tref: tref,
-          path: remote_path,
-          crc: nil,
-          size: nil,
-          chunks: []
-        }
+      case send_data_frame(state, asdu, opts) do
+        :ok ->
+          tref = Process.send_after(self(), {:pull_timeout, cmd_id}, timeout)
 
-        {:noreply,
-         %{touch_activity(state) | active_pulls: Map.put(state.active_pulls, cmd_id, pull)}}
+          pull = %{
+            from: from,
+            tref: tref,
+            path: remote_path,
+            stage: :await_brief,
+            crc: nil,
+            size: nil,
+            chunks: []
+          }
 
-      {:error, _} = err ->
-        {:reply, err, state}
+          {:noreply,
+           %{touch_activity(state) | active_pulls: Map.put(state.active_pulls, cmd_id, pull)}}
+
+        {:error, _} = err ->
+          {:reply, err, state}
+      end
     end
   end
 
@@ -563,6 +569,7 @@ defmodule ExCEP.Gateway.Client do
                FrameChannel.send_auth(socket, params.gateway_id, req,
                  signer: params.signer,
                  signed?: params.signer != nil,
+                 auth_signature_mode: params.compat.auth_signature_mode,
                  channel: params.channel
                ),
              {:ok, %Frame{auth?: true, asdu: resp_bin} = resp_frame, rest} <-
@@ -578,6 +585,7 @@ defmodule ExCEP.Gateway.Client do
                FrameChannel.send_auth(socket, params.gateway_id, %AuthAsdu.Confirm{r2: r2},
                  signer: params.signer,
                  signed?: params.signer != nil,
+                 auth_signature_mode: params.compat.auth_signature_mode,
                  channel: params.channel
                ) do
           {:ok, rest, master_name}
@@ -740,7 +748,7 @@ defmodule ExCEP.Gateway.Client do
       %{from: from, tref: tref, path: path} = pull ->
         case FileTransfer.init_pull_state(path, asdu) do
           {:ok, info} ->
-            updated = %{pull | crc: info.crc, size: info.size}
+            updated = %{pull | stage: :receiving, crc: info.crc, size: info.size}
             %{state | active_pulls: Map.put(state.active_pulls, cmd_id, updated)}
 
           {:error, reason} ->
@@ -754,29 +762,46 @@ defmodule ExCEP.Gateway.Client do
   defp handle_pull_data_trans(cmd_id, asdu, state) do
     pull = Map.fetch!(state.active_pulls, cmd_id)
 
-    case FileTransfer.append_segment(pull, asdu) do
-      {:more, updated} ->
-        _ = send_data_frame(state, Common.file_data_trans_resp(asdu, :ok), [])
-        %{state | active_pulls: Map.put(state.active_pulls, cmd_id, updated)}
+    if Map.get(pull, :stage) != :receiving do
+      Process.cancel_timer(pull.tref)
 
-      {:done, content} ->
-        Process.cancel_timer(pull.tref)
-        _ = send_data_frame(state, Common.file_data_trans_resp(asdu, :ok), [])
-        GenServer.reply(pull.from, {:ok, content})
-        %{state | active_pulls: Map.delete(state.active_pulls, cmd_id)}
+      _ =
+        send_data_frame(
+          state,
+          Common.file_data_trans_resp(
+            asdu,
+            {:error, :data_format_error, "FileDataTrans received before FileGetResp"}
+          ),
+          []
+        )
 
-      {:error, code, reason} ->
-        Process.cancel_timer(pull.tref)
+      GenServer.reply(pull.from, {:error, :unexpected_file_data_before_resp})
+      %{state | active_pulls: Map.delete(state.active_pulls, cmd_id)}
+    else
+      case FileTransfer.append_segment(pull, asdu) do
+        {:more, updated} ->
+          _ = send_data_frame(state, Common.file_data_trans_resp(asdu, :ok), [])
+          %{state | active_pulls: Map.put(state.active_pulls, cmd_id, updated)}
 
-        _ =
-          send_data_frame(
-            state,
-            Common.file_data_trans_resp(asdu, {:error, code, inspect(reason)}),
-            []
-          )
+        {:done, content} ->
+          Process.cancel_timer(pull.tref)
+          _ = send_data_frame(state, Common.file_data_trans_resp(asdu, :ok), [])
+          GenServer.reply(pull.from, {:ok, content})
+          %{state | active_pulls: Map.delete(state.active_pulls, cmd_id)}
 
-        GenServer.reply(pull.from, {:error, reason})
-        %{state | active_pulls: Map.delete(state.active_pulls, cmd_id)}
+        {:error, code, reason} ->
+          Process.cancel_timer(pull.tref)
+
+          _ =
+            send_data_frame(
+              state,
+              Common.file_data_trans_resp(asdu, {:error, code, inspect(reason)}),
+              []
+            )
+
+          GenServer.reply(pull.from, {:error, reason})
+          %{state | active_pulls: Map.delete(state.active_pulls, cmd_id)}
+      end
     end
   end
 

@@ -219,6 +219,19 @@ defmodule ExCEP.Codec.Frame do
     end
   end
 
+  @doc "Verifies the 64-byte frame-level signature of a decoded `%Frame{}` against `signer`."
+  @spec verify_signature(t(), term()) :: :ok | {:error, term()}
+  def verify_signature(%__MODULE__{signed?: false}, _signer), do: :ok
+  def verify_signature(%__MODULE__{signed?: true}, nil), do: :ok
+
+  def verify_signature(
+        %__MODULE__{signed?: true, raw_signed_data: data, signature: sig},
+        signer
+      )
+      when is_binary(data) and is_binary(sig) do
+    Signer.verify(signer, data, sig)
+  end
+
   # ---------------------------------------------------------------------------
   # Helpers
   # ---------------------------------------------------------------------------
@@ -268,8 +281,15 @@ defmodule ExCEP.Codec.Frame do
     end
   end
 
-  defp validate_asdu_len(bin) when byte_size(bin) <= @max_asdu_size, do: :ok
-  defp validate_asdu_len(bin), do: {:error, {:asdu_too_large, byte_size(bin)}}
+  defp validate_asdu_len(bin) do
+    max_size = min(ExCEP.Config.get(:max_asdu_size), @max_asdu_size)
+
+    if byte_size(bin) <= max_size do
+      :ok
+    else
+      {:error, {:asdu_too_large, byte_size(bin)}}
+    end
+  end
 
   defp maybe_compress(data, false, _mode), do: {:ok, data}
   defp maybe_compress(data, true, :zlib), do: {:ok, :zlib.compress(data)}

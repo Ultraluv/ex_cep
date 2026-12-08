@@ -64,10 +64,15 @@ defmodule ExCEP.Codec.Services.Business do
   end
 
   @doc """
-  Builds a `DevDelResp` (note: pass `legacy_typo: true` to emit `"DevDelRsep"` as printed in Table 107).
+  Builds a `DevDelResp` (respects `compat: %ExCEP.Compat{dev_del_resp_name: ...}` or `legacy_typo: true`).
   """
   def dev_del_resp(%DataAsdu{} = req, device_results, opts \\ []) when is_list(device_results) do
-    fun_name = if Keyword.get(opts, :legacy_typo, false), do: "DevDelRsep", else: "DevDelResp"
+    fun_name =
+      case Keyword.get(opts, :compat) do
+        %ExCEP.Compat{dev_del_resp_name: name} -> name
+        _ -> if Keyword.get(opts, :legacy_typo, false), do: "DevDelRsep", else: "DevDelResp"
+      end
+
     DataAsdu.reply(req, fun_name, %{"Devices" => device_results}, cot: :confirm)
   end
 
@@ -117,8 +122,45 @@ defmodule ExCEP.Codec.Services.Business do
   end
 
   def para_read(node_id, devices, opts \\ []) when is_list(devices) do
-    DataAsdu.new("ParaRead", node_id, :request, %{"Devices" => devices}, opts)
+    all_key =
+      case Keyword.get(opts, :compat) do
+        %ExCEP.Compat{para_read_all_key: key} -> key
+        _ -> Keyword.get(opts, :all_key)
+      end
+
+    normalized_devices =
+      if is_binary(all_key) do
+        Enum.map(devices, &normalize_para_read_device(&1, all_key))
+      else
+        devices
+      end
+
+    DataAsdu.new("ParaRead", node_id, :request, %{"Devices" => normalized_devices}, opts)
   end
+
+  defp normalize_para_read_device(%{"Services" => svcs} = dev, all_key) when is_list(svcs) do
+    mapped =
+      Enum.map(svcs, fn
+        %{} = svc ->
+          case Map.get(svc, "DataAll") || Map.get(svc, "All") do
+            nil ->
+              svc
+
+            val ->
+              svc
+              |> Map.delete("DataAll")
+              |> Map.delete("All")
+              |> Map.put(all_key, val)
+          end
+
+        other ->
+          other
+      end)
+
+    Map.put(dev, "Services", mapped)
+  end
+
+  defp normalize_para_read_device(other, _all_key), do: other
 
   def para_read_resp(%DataAsdu{} = req, devices) when is_list(devices) do
     DataAsdu.reply(req, "ParaReadResp", %{"Devices" => devices})

@@ -3,6 +3,8 @@ defmodule ExCEP.Transport.Socket do
   Unified TCP / TLS socket wrapper over Erlang `:gen_tcp` and `:ssl` (IPv4 & IPv6).
   """
 
+  alias ExCEP.Config
+
   @type transport :: :tcp | :tls
   @type t ::
           {:tcp, :gen_tcp.socket()} | {:tls, :ssl.sslsocket()} | {:tls_pending, :ssl.sslsocket()}
@@ -12,9 +14,9 @@ defmodule ExCEP.Transport.Socket do
   @spec connect(String.t() | :inet.ip_address(), :inet.port_number(), keyword()) ::
           {:ok, t()} | {:error, term()}
   def connect(host, port, opts \\ []) do
-    timeout = Keyword.get(opts, :connect_timeout_ms, 10_000)
+    timeout = Keyword.get(opts, :connect_timeout_ms, Config.get(:connect_timeout_ms))
     tls_opts = Keyword.get(opts, :tls_options)
-    keepalive = Keyword.get(opts, :keepalive, true)
+    keepalive = Keyword.get(opts, :keepalive, Config.get(:tcp_keepalive))
 
     host_arg = normalize_host(host)
     inet_opts = inet_family_opt(host_arg)

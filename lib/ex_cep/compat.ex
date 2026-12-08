@@ -63,4 +63,13 @@ defmodule ExCEP.Compat do
       deflate_mode: :zlib
     }
   end
+
+  @doc "Applies `compat.sm2_user_id` to an `{ExCEP.Crypto.SM2, opts}` signer when `:user_id` is unset."
+  @spec apply_signer({module(), term()} | nil, t()) :: {module(), term()} | nil
+  def apply_signer({ExCEP.Crypto.SM2, opts}, %__MODULE__{sm2_user_id: uid})
+      when is_list(opts) and is_binary(uid) do
+    {ExCEP.Crypto.SM2, Keyword.put_new(opts, :user_id, uid)}
+  end
+
+  def apply_signer(signer, _compat), do: signer
 end

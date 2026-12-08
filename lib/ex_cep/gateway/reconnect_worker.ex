@@ -8,6 +8,7 @@ defmodule ExCEP.Gateway.ReconnectWorker do
   """
 
   use GenServer
+  require Logger
 
   alias ExCEP.Gateway.Client
   alias ExCEP.Telemetry
@@ -20,6 +21,8 @@ defmodule ExCEP.Gateway.ReconnectWorker do
     :on_connected,
     :on_disconnected,
     :reconnect_timer,
+    :connect_task_ref,
+    :connect_task_pid,
     initial_backoff_ms: 500,
     max_backoff_ms: 15_000,
     current_backoff_ms: 500,
@@ -39,6 +42,15 @@ defmodule ExCEP.Gateway.ReconnectWorker do
   @doc "Returns `true` if the worker is currently connected."
   @spec connected?(GenServer.server()) :: boolean()
   def connected?(worker), do: GenServer.call(worker, :connected?)
+
+  @doc "Closes the underlying client and stops the reconnect worker."
+  @spec close(GenServer.server()) :: :ok
+  def close(worker) do
+    GenServer.stop(worker, :normal)
+  catch
+    :exit, {:noproc, _} -> :ok
+    :exit, {:normal, _} -> :ok
+  end
 
   @doc false
   def notify_closed(reason, worker_pid), do: send(worker_pid, {:cep_disconnected, reason})
@@ -93,13 +105,32 @@ defmodule ExCEP.Gateway.ReconnectWorker do
     {:noreply, %{state | reconnect_timer: nil}}
   end
 
+  def handle_info(:attempt_connect, %{connect_task_ref: ref} = state) when is_reference(ref) do
+    {:noreply, %{state | reconnect_timer: nil}}
+  end
+
   def handle_info(:attempt_connect, state) do
-    result =
-      try do
-        Client.connect(state.client)
-      catch
-        :exit, reason -> {:error, {:connect_exit, reason}}
-      end
+    worker = self()
+    client = state.client
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        result =
+          try do
+            Client.connect(client)
+          catch
+            :exit, reason -> {:error, {:connect_exit, reason}}
+          end
+
+        send(worker, {:connect_attempt_result, self(), result})
+      end)
+
+    {:noreply, %{state | reconnect_timer: nil, connect_task_pid: pid, connect_task_ref: ref}}
+  end
+
+  def handle_info({:connect_attempt_result, pid, result}, %{connect_task_pid: pid} = state) do
+    if state.connect_task_ref, do: Process.demonitor(state.connect_task_ref, [:flush])
+    state = %{state | connect_task_pid: nil, connect_task_ref: nil}
 
     case result do
       :ok ->
@@ -133,6 +164,30 @@ defmodule ExCEP.Gateway.ReconnectWorker do
     end
   end
 
+  def handle_info({:connect_attempt_result, _stale_pid, _result}, state) do
+    {:noreply, state}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{connect_task_ref: ref} = state) do
+    attempt = state.attempt + 1
+    delay = state.current_backoff_ms
+    timer = Process.send_after(self(), :attempt_connect, delay)
+    next_backoff = min(delay * 2, state.max_backoff_ms)
+
+    emit_reconnect_scheduled(state, delay, attempt, {:connect_task_exit, reason})
+
+    {:noreply,
+     %{
+       state
+       | connected?: false,
+         connect_task_pid: nil,
+         connect_task_ref: nil,
+         attempt: attempt,
+         current_backoff_ms: next_backoff,
+         reconnect_timer: timer
+     }}
+  end
+
   def handle_info({:cep_disconnected, reason}, state) do
     invoke_cb(state.on_disconnected, [reason])
     if state.reconnect_timer, do: Process.cancel_timer(state.reconnect_timer)
@@ -153,6 +208,25 @@ defmodule ExCEP.Gateway.ReconnectWorker do
      }}
   end
 
+  def handle_info(_msg, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, state) do
+    if state.reconnect_timer, do: Process.cancel_timer(state.reconnect_timer)
+    if state.connect_task_ref, do: Process.demonitor(state.connect_task_ref, [:flush])
+    if state.connect_task_pid, do: Process.exit(state.connect_task_pid, :kill)
+
+    if state.client && Process.alive?(state.client) do
+      try do
+        Client.close(state.client)
+      catch
+        :exit, _ -> :ok
+      end
+    end
+
+    :ok
+  end
+
   defp emit_reconnect_scheduled(state, delay_ms, attempt, reason) do
     Telemetry.execute(
       [:ex_cep, :gateway, :reconnect, :scheduled],
@@ -167,6 +241,15 @@ defmodule ExCEP.Gateway.ReconnectWorker do
   end
 
   defp invoke_cb(nil, _args), do: :ok
-  defp invoke_cb(fun, args) when is_function(fun), do: apply(fun, args)
-  defp invoke_cb({m, f, extra}, args), do: apply(m, f, args ++ extra)
+
+  defp invoke_cb(cb, args) do
+    case cb do
+      fun when is_function(fun) -> apply(fun, args)
+      {m, f, extra} -> apply(m, f, args ++ extra)
+    end
+  rescue
+    e ->
+      Logger.warning("[ExCEP.Gateway.ReconnectWorker] Callback raised: #{Exception.message(e)}")
+      :ok
+  end
 end

@@ -9,7 +9,7 @@ Add `ex_cep` to your `mix.exs` dependencies:
 ```elixir
 def deps do
   [
-    {:ex_cep, "~> 0.1.2"}
+    {:ex_cep, "~> 0.1.3"}
   ]
 end
 ```
@@ -58,9 +58,58 @@ end
 :ok = ExCEP.stop_server(server)
 ```
 
+## Production Features
+
+### Per-Gateway SM2 Public Keys & Connection Limits
+
+In multi-gateway deployments where each Edge Gateway holds its own SM2 keypair, pass `:signer_resolver` and `:max_connections` to `ExCEP.Cluster.Server`:
+
+```elixir
+{:ok, server} =
+  ExCEP.start_server(
+    channel: :management,
+    port: 9901,
+    max_connections: 256,
+    signer_resolver: fn gw_id ->
+      case MyRegistry.fetch_sm2_pub(gw_id) do
+        {:ok, peer_pub} ->
+          {:ok, {ExCEP.Crypto.SM2, private_key: cluster_priv, peer_public_key: peer_pub}}
+
+        :error ->
+          {:error, :unknown_gateway}
+      end
+    end
+  )
+```
+
+`max_connections` enforces the limit across **all** active TCP sessions (including unauthenticated handshaking connections).
+
+### Dual-Channel Auto-Reconnect & Deadband Reporting
+
+- `ExCEP.Gateway.DualChannel` supports `auto_reconnect: true` (backed by independent `ExCEP.Gateway.ReconnectWorker` processes for Management `9901` and Business `9902`), plus `connected?/1` and `channel_status/1`.
+- `ExCEP.Gateway.ReportScheduler.register_model/2` enables TS2.1 relative (`"0"`) and absolute (`"1"`) deadband filtering on spontaneous `DataSpont` uploads relative to each point's last reported value.
+
+### Field Vendor Compatibility (`ExCEP.Compat`)
+
+Use `ExCEP.Compat` presets (`:standard`, `:strict_spec`, `:raw_deflate`) or override individual struct fields for site-specific quirks:
+
+- `deflate_mode`: `:zlib` | `:raw`
+- `auth_signature_mode`: `:trailer` | `:embedded`
+- `sm2_user_id`: SM2 `ZA` user ID (default `"1234567812345678"`)
+- `dev_del_resp_name`: `"DevDelResp"` | `"DevDelRsp"`
+- `para_read_all_key`: `"DataAll"` | `"AllData"`
+- `periodic_trans_cot`: `"peroid"` (TS2.2 Table 112 literal) | `"period"`
+
 ## Telemetry
 
 Attach the default logger with `ExCEP.Telemetry.attach_default_logger/1` or subscribe to `ExCEP.Telemetry.events/0`.
+
+Gateway client lifecycle & request observability includes:
+- `[:ex_cep, :gateway, :request, :start | :stop]` (single terminal event per attempt with `attempt_id`, `queue_duration`, `response_duration`, `duration`, `result`, `business_code`)
+- `[:ex_cep, :gateway, :response, :unmatched]`
+- `[:ex_cep, :gateway, :connect, :stop]` (`stage: :tcp_connect | :auth`, normalized `reason`)
+- `[:ex_cep, :gateway, :reconnect, :scheduled]`
+- `[:ex_cep, :gateway, :channel, :ready | :closed]` (`conn_id`, `dropped_pending_count`, `dropped_pulls_count`)
 
 Pass an optional flat scalar `telemetry_context: %{...}` map to `ExCEP.Gateway.Client`, `ExCEP.Gateway.ReconnectWorker`, `ExCEP.Gateway.DualChannel`, or `ExCEP.Cluster.Server` (propagated to `ExCEP.Cluster.Session`) to attach correlation fields (e.g. `channel_id`, `config_revision`) to all emitted events and spans without overwriting native library keys (`result`, `status`, `channel`, etc.).
 

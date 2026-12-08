@@ -9,6 +9,8 @@ defmodule ExCEP.Gateway.SubscriptionManager do
      overwriting prior subscriptions for each `{model, service_id, device_id}`.
   """
 
+  @max_period_sec 4_294_967
+
   defstruct model_rules: %{}, device_rules: %{}
 
   @type rule :: %{
@@ -60,12 +62,12 @@ defmodule ExCEP.Gateway.SubscriptionManager do
   def apply_subscriptions(%__MODULE__{} = mgr, _other), do: {mgr, []}
 
   defp apply_service_sub(mgr, model, svc) do
-    service_id = Map.get(svc, "ServiceId", "analog")
+    service_id = to_string(Map.get(svc, "ServiceId", "analog"))
     all_dev? = Map.get(svc, "AllDev") == "1"
     all_data? = Map.get(svc, "AllData") == "1"
     spont? = Map.get(svc, "Spont") == "1"
     period_sec = parse_non_neg_int(Map.get(svc, "Period", "0"))
-    data_list = Map.get(svc, "DataList", [])
+    data_list = normalize_string_list(Map.get(svc, "DataList"))
 
     rule = %{
       model: model,
@@ -90,7 +92,7 @@ defmodule ExCEP.Gateway.SubscriptionManager do
       resp = %{"ServiceId" => service_id, "Status" => "0", "DeviceList" => []}
       {resp, new_mgr}
     else
-      dev_list = Map.get(svc, "DeviceList", [])
+      dev_list = normalize_string_list(Map.get(svc, "DeviceList"))
 
       new_dev_rules =
         Enum.reduce(dev_list, mgr.device_rules, fn dev_id, acc ->
@@ -123,36 +125,72 @@ defmodule ExCEP.Gateway.SubscriptionManager do
   end
 
   @doc "Handles `GetDataSubs` queries and returns the `Subs` array for `GetDataSubsResp`."
-  @spec query_subscriptions(t(), [map()]) :: [map()]
+  @spec query_subscriptions(t(), term()) :: [map()]
   def query_subscriptions(%__MODULE__{} = mgr, query_subs) when is_list(query_subs) do
-    Enum.map(query_subs, fn sub ->
-      model = Map.get(sub, "Model", "")
+    Enum.flat_map(query_subs, fn
+      sub when is_map(sub) ->
+        model = to_string(Map.get(sub, "Model", ""))
 
-      services =
-        Enum.flat_map(Map.get(sub, "Services", []), fn svc ->
-          service_id = Map.get(svc, "ServiceId", "analog")
-          all_dev? = Map.get(svc, "AllDev") == "1"
-
-          if all_dev? do
-            case Map.get(mgr.model_rules, {model, service_id}) do
-              nil -> []
-              rule -> [format_rule(rule, true, [])]
-            end
-          else
-            dev_list = Map.get(svc, "DeviceList", [])
-
-            Enum.flat_map(dev_list, fn dev_id ->
-              case resolve(mgr, model, service_id, dev_id) do
-                nil -> []
-                rule -> [format_rule(rule, false, [dev_id])]
-              end
-            end)
+        raw_services =
+          case Map.get(sub, "Services") do
+            l when is_list(l) -> l
+            _ -> []
           end
-        end)
 
-      %{"Model" => model, "Services" => services}
+        services =
+          Enum.flat_map(raw_services, fn
+            svc when is_map(svc) ->
+              service_id = to_string(Map.get(svc, "ServiceId", "analog"))
+              all_dev? = Map.get(svc, "AllDev") == "1"
+
+              if all_dev? do
+                case Map.get(mgr.model_rules, {model, service_id}) do
+                  nil -> []
+                  rule -> [format_rule(rule, true, [])]
+                end
+              else
+                dev_list = normalize_string_list(Map.get(svc, "DeviceList"))
+
+                Enum.flat_map(dev_list, fn dev_id ->
+                  case resolve(mgr, model, service_id, dev_id) do
+                    nil -> []
+                    rule -> [format_rule(rule, false, [dev_id])]
+                  end
+                end)
+              end
+
+            _other ->
+              []
+          end)
+
+        [%{"Model" => model, "Services" => services}]
+
+      _other ->
+        []
     end)
   end
+
+  def query_subscriptions(%__MODULE__{}, _other), do: []
+
+  @doc "Returns all subscribed `service_id` values relevant to `{model, device_id}`."
+  @spec subscribed_services(t(), String.t(), String.t()) :: [String.t()]
+  def subscribed_services(%__MODULE__{} = mgr, model, device_id) do
+    model_svcs =
+      for {{m, s}, _rule} <- mgr.model_rules, m == model, do: s
+
+    dev_svcs =
+      for {{m, s, d}, _rule} <- mgr.device_rules, m == model and d == device_id, do: s
+
+    Enum.uniq(model_svcs ++ dev_svcs)
+  end
+
+  defp normalize_string_list(list) when is_list(list) do
+    list
+    |> Enum.filter(&(is_binary(&1) or is_integer(&1) or is_atom(&1)))
+    |> Enum.map(&to_string/1)
+  end
+
+  defp normalize_string_list(_), do: []
 
   defp format_rule(rule, all_dev?, dev_list) do
     %{
@@ -166,11 +204,11 @@ defmodule ExCEP.Gateway.SubscriptionManager do
     }
   end
 
-  defp parse_non_neg_int(val) when is_integer(val) and val >= 0, do: val
+  defp parse_non_neg_int(val) when is_integer(val) and val >= 0, do: min(val, @max_period_sec)
 
   defp parse_non_neg_int(val) when is_binary(val) do
-    case Integer.parse(val) do
-      {n, _} when n >= 0 -> n
+    case Integer.parse(String.trim(val)) do
+      {n, ""} when n >= 0 -> min(n, @max_period_sec)
       _ -> 0
     end
   end

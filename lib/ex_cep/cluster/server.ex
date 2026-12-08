@@ -25,7 +25,9 @@ defmodule ExCEP.Cluster.Server do
     # %{gateway_id => session_pid}
     sessions: %{},
     # %{session_pid => gateway_id}
-    pid_to_gw: %{}
+    pid_to_gw: %{},
+    # All active session pids (including unauthenticated handshaking sessions)
+    active_pids: MapSet.new()
   ]
 
   # ---------------------------------------------------------------------------
@@ -135,20 +137,26 @@ defmodule ExCEP.Cluster.Server do
       {:ok, listen_socket} ->
         {:ok, {_ip, bound_port}} = Socket.sockname(listen_socket)
 
+        compat = Keyword.get(opts, :compat, %ExCEP.Compat{})
+        signer = opts |> Keyword.get(:signer) |> ExCEP.Compat.apply_signer(compat)
+        handler_opts = opts |> Keyword.get(:handler_opts, []) |> Keyword.put_new(:compat, compat)
+
         session_opts = [
           server: self(),
           channel: channel,
           master_name: Keyword.get(opts, :master_name, "ExCEP-Cluster"),
           local_ip: Keyword.get(opts, :local_ip),
-          signer: Keyword.get(opts, :signer),
+          signer: signer,
+          signer_resolver: Keyword.get(opts, :signer_resolver),
           cipher: Keyword.get(opts, :cipher),
-          compat: Keyword.get(opts, :compat, %ExCEP.Compat{}),
+          compat: compat,
           authenticator: Keyword.get(opts, :authenticator),
           handler: Keyword.get(opts, :handler, DefaultHandler),
-          handler_opts: Keyword.get(opts, :handler_opts, []),
+          handler_opts: handler_opts,
+          max_connections: Keyword.get(opts, :max_connections, Config.get(:max_connections)),
           require_auth: Keyword.get(opts, :require_auth, Config.get(:require_auth)),
           sign_control: Keyword.get(opts, :sign_control, Config.get(:require_control_signature)),
-          compress: Keyword.get(opts, :compress, :auto),
+          compress: Keyword.get(opts, :compress, Config.get(:default_compress)),
           compress_threshold_bytes:
             Keyword.get(opts, :compress_threshold_bytes, Config.get(:compress_threshold_bytes)),
           heartbeat_interval_ms:
@@ -186,6 +194,14 @@ defmodule ExCEP.Cluster.Server do
 
   def handle_call(:session_count, _from, state), do: {:reply, map_size(state.sessions), state}
 
+  def handle_call(:connection_count, _from, state),
+    do: {:reply, MapSet.size(state.active_pids), state}
+
+  def handle_call({:track_session, pid}, _from, state) do
+    Process.monitor(pid)
+    {:reply, :ok, %{state | active_pids: MapSet.put(state.active_pids, pid)}}
+  end
+
   def handle_call({:get_session, gw_id}, _from, state) do
     case Map.get(state.sessions, gw_id) do
       nil -> {:reply, {:error, :not_connected}, state}
@@ -195,7 +211,9 @@ defmodule ExCEP.Cluster.Server do
 
   @impl true
   def handle_info({:session_authenticated, pid, gw_id, _channel}, state) do
-    Process.monitor(pid)
+    if not MapSet.member?(state.active_pids, pid) do
+      Process.monitor(pid)
+    end
 
     # Close stale session asynchronously so a busy old session cannot block the Server
     case Map.get(state.sessions, gw_id) do
@@ -214,7 +232,8 @@ defmodule ExCEP.Cluster.Server do
 
     sessions = Map.put(state.sessions, gw_id, pid)
     pid_to_gw = Map.put(state.pid_to_gw, pid, gw_id)
-    {:noreply, %{state | sessions: sessions, pid_to_gw: pid_to_gw}}
+    active_pids = MapSet.put(state.active_pids, pid)
+    {:noreply, %{state | sessions: sessions, pid_to_gw: pid_to_gw, active_pids: active_pids}}
   end
 
   def handle_info({:session_closed, pid, _gw_id}, state) do
@@ -231,7 +250,9 @@ defmodule ExCEP.Cluster.Server do
   def terminate(_reason, state) do
     if state.listen_socket, do: Socket.close(state.listen_socket)
 
-    Enum.each(state.sessions, fn {_gw, pid} ->
+    state.active_pids
+    |> MapSet.union(MapSet.new(Map.values(state.sessions)))
+    |> Enum.each(fn pid ->
       if Process.alive?(pid), do: Session.close(pid)
     end)
 
@@ -244,9 +265,11 @@ defmodule ExCEP.Cluster.Server do
   end
 
   defp remove_session(state, pid) do
+    active_pids = MapSet.delete(state.active_pids, pid)
+
     case Map.pop(state.pid_to_gw, pid) do
       {nil, _} ->
-        state
+        %{state | active_pids: active_pids}
 
       {gw_id, pid_to_gw} ->
         sessions =
@@ -254,7 +277,7 @@ defmodule ExCEP.Cluster.Server do
             do: Map.delete(state.sessions, gw_id),
             else: state.sessions
 
-        %{state | sessions: sessions, pid_to_gw: pid_to_gw}
+        %{state | sessions: sessions, pid_to_gw: pid_to_gw, active_pids: active_pids}
     end
   end
 
@@ -265,7 +288,7 @@ defmodule ExCEP.Cluster.Server do
 
         current_conns =
           try do
-            GenServer.call(server_pid, :session_count, 5_000)
+            GenServer.call(server_pid, :connection_count, 5_000)
           catch
             :exit, _ -> max_conns
           end
@@ -280,6 +303,12 @@ defmodule ExCEP.Cluster.Server do
           # Start session unlinked so a single bad/crashing client cannot bring down the server
           case Session.start([socket: client_socket] ++ session_opts) do
             {:ok, session_pid} ->
+              try do
+                GenServer.call(server_pid, {:track_session, session_pid}, 5_000)
+              catch
+                :exit, _ -> :ok
+              end
+
               case Socket.controlling_process(client_socket, session_pid) do
                 :ok ->
                   send(session_pid, :socket_ready)

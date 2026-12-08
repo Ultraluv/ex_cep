@@ -586,5 +586,86 @@ defmodule ExCEP.ExtensionsTest do
       {:reply, %{data: %{"Status" => "1"}}, _hstate} =
         ExCEP.Gateway.DefaultHandler.handle_asdu(bad_exec, :business, hstate)
     end
+
+    test "ExCEP.Compat profiles (embedded auth signature, custom sm2_user_id, DevDelRsep, All/DataAll, periodic_trans_cot) work end-to-end" do
+      {c_pub, c_priv} = SM2.generate_keypair()
+      {g_pub, g_priv} = SM2.generate_keypair()
+
+      compat =
+        ExCEP.Compat.strict_spec()
+        |> Map.merge(%{auth_signature_mode: :embedded, sm2_user_id: "CUSTOM-GRID-UID"})
+
+      {:ok, server} =
+        ExCEP.start_server(
+          channel: :business,
+          port: 0,
+          compat: compat,
+          signer: {SM2, private_key: c_priv, peer_public_key: g_pub}
+        )
+
+      port = ExCEP.Cluster.Server.port(server)
+
+      {:ok, client} =
+        ExCEP.connect("127.0.0.1", port,
+          channel: :business,
+          gateway_id: "GW-COMPAT",
+          compat: compat,
+          signer: {SM2, private_key: g_priv, peer_public_key: c_pub}
+        )
+
+      # DevDel with strict_spec() emits "DevDelRsep"
+      assert {:ok, %{head: %{fun_name: "DevDelRsep"}}} =
+               ExCEP.report_dev_del(client, "GW-COMPAT", [%{"DeviceId" => "D1"}])
+
+      # Business.para_read respects compat.para_read_all_key
+      pr_strict =
+        ExCEP.Codec.Services.Business.para_read(
+          "GW-COMPAT",
+          [
+            %{"DeviceId" => "D1", "Services" => [%{"ServiceId" => "parameter", "DataAll" => "1"}]}
+          ],
+          compat: ExCEP.Compat.strict_spec()
+        )
+
+      assert [%{"Services" => [%{"All" => "1"}]}] = pr_strict.data["Devices"]
+
+      pr_clean =
+        ExCEP.Codec.Services.Business.para_read(
+          "GW-COMPAT",
+          [%{"DeviceId" => "D1", "Services" => [%{"ServiceId" => "parameter", "All" => "1"}]}],
+          compat: ExCEP.Compat.clean_modern()
+        )
+
+      assert [%{"Services" => [%{"DataAll" => "1"}]}] = pr_clean.data["Devices"]
+
+      # Config :max_asdu_size and :default_compress are respected at runtime
+      prev_max = Application.get_env(:ex_cep, :max_asdu_size)
+      prev_comp = Application.get_env(:ex_cep, :default_compress)
+
+      on_exit(fn ->
+        if prev_max == nil,
+          do: Application.delete_env(:ex_cep, :max_asdu_size),
+          else: Application.put_env(:ex_cep, :max_asdu_size, prev_max)
+
+        if prev_comp == nil,
+          do: Application.delete_env(:ex_cep, :default_compress),
+          else: Application.put_env(:ex_cep, :default_compress, prev_comp)
+      end)
+
+      Application.put_env(:ex_cep, :max_asdu_size, 100)
+      Application.put_env(:ex_cep, :default_compress, :auto)
+
+      assert %ExCEP.Transport.ConnectionParams{compress: :auto} =
+               ExCEP.Transport.ConnectionParams.new([])
+
+      assert {:error, {:asdu_too_large, 150}} =
+               ExCEP.Codec.Frame.encode(%ExCEP.Codec.Frame{
+                 gateway_id: "GW-1",
+                 asdu: :binary.copy("x", 150)
+               })
+
+      GenServer.stop(client)
+      GenServer.stop(server)
+    end
   end
 end

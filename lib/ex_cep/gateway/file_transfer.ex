@@ -144,25 +144,46 @@ defmodule ExCEP.Gateway.FileTransfer do
   @doc """
   Helper for `FileGet` receiver/reassembler state.
   Given a `FileGetResp` ASDU, creates an initial transfer accumulator map.
+  Rejects negative/non-integer `FileSize` or declared sizes exceeding `:max_bytes`
+  (default `#{@max_file_size}` bytes).
   """
-  @spec init_pull_state(String.t(), DataAsdu.t()) :: {:ok, map()} | {:error, term()}
-  def init_pull_state(path, %DataAsdu{
-        head: %{fun_name: "FileGetResp"},
-        data: %{"Status" => "0"} = d
-      }) do
-    {:ok,
-     %{
-       cmd_id: to_string(Map.get(d, "CmdId", "0")),
-       path: path,
-       crc: Map.get(d, "FileCrc", ""),
-       size: Map.get(d, "FileSize", "0"),
-       modify_time: Map.get(d, "ModifyTime", ""),
-       next_seg_no: 1,
-       chunks: []
-     }}
+  @spec init_pull_state(String.t(), DataAsdu.t(), keyword()) :: {:ok, map()} | {:error, term()}
+  def init_pull_state(path, asdu, opts \\ [])
+
+  def init_pull_state(
+        path,
+        %DataAsdu{
+          head: %{fun_name: "FileGetResp"},
+          data: %{"Status" => "0"} = d
+        },
+        opts
+      ) do
+    max_bytes = Keyword.get(opts, :max_bytes, @max_file_size)
+    raw_size = Map.get(d, "FileSize", "0")
+
+    case parse_non_neg_int(raw_size) do
+      {:ok, sz} when sz <= max_bytes ->
+        {:ok,
+         %{
+           cmd_id: to_string(Map.get(d, "CmdId", "0")),
+           path: path,
+           crc: Map.get(d, "FileCrc", ""),
+           size: raw_size,
+           modify_time: Map.get(d, "ModifyTime", ""),
+           next_seg_no: 1,
+           max_bytes: max_bytes,
+           chunks: []
+         }}
+
+      {:ok, sz} ->
+        {:error, {:file_too_large, sz, max_bytes}}
+
+      {:error, _} = err ->
+        err
+    end
   end
 
-  def init_pull_state(_path, %DataAsdu{data: d}), do: {:error, {:file_get_rejected, d}}
+  def init_pull_state(_path, %DataAsdu{data: d}, _opts), do: {:error, {:file_get_rejected, d}}
 
   @doc """
   Validates monotonic `FileSegNo` (1, 2, 3, ...) and Base64-decodes a `FileDataTrans` ASDU
@@ -185,13 +206,13 @@ defmodule ExCEP.Gateway.FileTransfer do
 
     declared_limit =
       case parse_non_neg_int(Map.get(xfer, :size)) do
-        {:ok, sz} when sz > 0 -> min(sz, max_bytes)
+        {:ok, sz} when sz >= 0 -> min(sz, max_bytes)
         _ -> max_bytes
       end
 
-    with {seg_no, ""} when seg_no == expected_seg <- Integer.parse(seg_str),
-         true <- is_binary(b64),
-         {:ok, raw} <- Base.decode64(b64) do
+    with {:seg, {seg_no, ""}} when seg_no == expected_seg <- {:seg, Integer.parse(seg_str)},
+         {:b64_bin, true} <- {:b64_bin, is_binary(b64)},
+         {:b64, {:ok, raw}} <- {:b64, Base.decode64(b64)} do
       new_received = received_bytes + byte_size(raw)
 
       cond do
@@ -214,14 +235,14 @@ defmodule ExCEP.Gateway.FileTransfer do
           end
       end
     else
-      false ->
-        {:error, :data_format_error, :invalid_base64}
-
-      :error ->
-        {:error, :data_format_error, :invalid_base64}
-
-      _ ->
+      {:seg, _} ->
         {:error, :data_format_error, {:unexpected_seg_no, seg_str, expected_seg}}
+
+      {:b64_bin, false} ->
+        {:error, :data_format_error, :invalid_base64}
+
+      {:b64, :error} ->
+        {:error, :data_format_error, :invalid_base64}
     end
   end
 

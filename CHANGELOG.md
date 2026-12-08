@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.3
+
+### Added
+- **Per-gateway SM2 key resolution**: `ExCEP.Cluster.Server` & `ExCEP.Cluster.Session` now support `:signer_resolver` (`gateway_id -> {:ok, signer} | signer | nil | {:error, reason}`) together with `ExCEP.Codec.Frame.verify_signature/2` for multi-gateway SM2 deployments.
+- **Gateway terminal & lifecycle telemetry**: `[:ex_cep, :gateway, :request, :start | :stop]` (with `attempt_id`, `queue_duration`, `response_duration`, `result`, `business_code`), `[:ex_cep, :gateway, :response, :unmatched]`, `[:ex_cep, :gateway, :connect, :stop]`, `[:ex_cep, :gateway, :reconnect, :scheduled]`, and `[:ex_cep, :gateway, :channel, :ready | :closed]`.
+- **Deadband filtering in `ExCEP.Gateway.ReportScheduler`**: `register_model/2` and `:models` option evaluate TS2.1 relative (`"0"`) and absolute (`"1"`) deadbands against each point's last reported value; periodic timers also cover custom subscribed `ServiceId`s.
+- **`ExCEP.Gateway.DualChannel` enhancements**: `auto_reconnect: true` mode (backed by `ReconnectWorker`), `connected?/1`, and `channel_status/1`.
+- **`ExCEP.Gateway.ReconnectWorker.close/1`** and non-blocking async connect attempts with callback exception isolation.
+
+### Fixed
+- **Full `ExCEP.Compat` & `ExCEP.Config` runtime wiring**: wired `auth_signature_mode: :embedded`, `sm2_user_id`, `dev_del_resp_name`, `para_read_all_key`, `periodic_trans_cot`, `:default_compress`, `:request_timeout_ms`, `:tcp_keepalive`, and `:max_asdu_size`; aligned Management alarm helpers with `AlarmEvent.encode/1`, default `Msg` auto-fill, and UTF-8 safe 256-char truncation.
+- **`ExCEP.Cluster.Server` connection limits**: forwarded `:max_connections` to `session_opts` and tracked all active sessions (including unauthenticated handshaking sockets) to enforce the limit and close all sockets on shutdown.
+- **Subscription & scheduler resilience**: guarded `ExCEP.Gateway.SubscriptionManager` against malformed non-list/non-map `DataSubs`/`GetDataSubs` payloads, required exact integer parsing for `Period`, and capped periodic timer intervals to Erlang VM's `4_294_967_295` ms limit.
+- **File transfer pull state machine**: enforced upfront `max_bytes` check in `FileTransfer.init_pull_state/3`, tightened 0-byte file `declared_limit` to `0`, fixed non-numeric `FileSegNo` error reporting (`:unexpected_seg_no`), guarded duplicate `cmd_id`, and rejected `FileDataTrans` arriving before `FileGetResp` in both `Gateway.Client` and `Cluster.Session`.
+- **Graceful peer disconnect during auth completion**: handled `Socket.setopts/2` errors cleanly in `Cluster.Session.finalize_session_open/4`.
+
 ## 0.1.2
 
 ### Added

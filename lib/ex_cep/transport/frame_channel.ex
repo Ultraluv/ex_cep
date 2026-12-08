@@ -4,6 +4,8 @@ defmodule ExCEP.Transport.FrameChannel do
   """
 
   alias ExCEP.Codec.{AuthAsdu, DataAsdu, Frame}
+  alias ExCEP.Config
+  alias ExCEP.Crypto.Signer
   alias ExCEP.Telemetry
   alias ExCEP.Transport.Socket
 
@@ -12,17 +14,11 @@ defmodule ExCEP.Transport.FrameChannel do
   def send_auth(socket, gateway_id, auth_asdu, opts \\ []) do
     signer = Keyword.get(opts, :signer)
     signed? = Keyword.get(opts, :signed?, signer != nil)
+    auth_signature_mode = Keyword.get(opts, :auth_signature_mode, :trailer)
     channel = Keyword.get(opts, :channel, :business)
 
     with {:ok, bin} <- AuthAsdu.encode(auth_asdu),
-         frame <- %Frame{
-           gateway_id: gateway_id,
-           asdu: bin,
-           auth?: true,
-           signed?: signed?,
-           compressed?: false
-         },
-         {:ok, wire} <- Frame.encode(frame, signer: signer),
+         {:ok, wire} <- encode_auth_wire(gateway_id, bin, signer, signed?, auth_signature_mode),
          :ok <- Socket.send(socket, wire) do
       Telemetry.raw_frame(:tx, elem(socket, 0), wire, true)
 
@@ -35,6 +31,44 @@ defmodule ExCEP.Transport.FrameChannel do
       :ok
     end
   end
+
+  defp encode_auth_wire(gateway_id, bin, signer, true, :embedded) when not is_nil(signer) do
+    len = byte_size(bin) + 64
+
+    with {:ok, gw_bin} <- encode_gateway_id_24(gateway_id) do
+      # ctrl = 0x02 (auth?: true, signed?: false, compressed?: false)
+      header =
+        <<Frame.sync_bytes()::binary, len::unsigned-big-16, 0x02::unsigned-8, 0::unsigned-8,
+          gw_bin::binary>>
+
+      signed_body = <<header::binary, bin::binary>>
+
+      case Signer.sign(signer, signed_body) do
+        {:ok, sig} when byte_size(sig) == 64 -> {:ok, <<signed_body::binary, sig::binary>>}
+        {:ok, _} -> {:error, :invalid_signature_size}
+        {:error, _} = err -> err
+      end
+    end
+  end
+
+  defp encode_auth_wire(gateway_id, bin, signer, signed?, _mode) do
+    frame = %Frame{
+      gateway_id: gateway_id,
+      asdu: bin,
+      auth?: true,
+      signed?: signed?,
+      compressed?: false
+    }
+
+    Frame.encode(frame, signer: signer)
+  end
+
+  defp encode_gateway_id_24(id) when is_binary(id) and byte_size(id) in 1..23 do
+    pad_len = 24 - byte_size(id)
+    {:ok, <<id::binary, 0::size(pad_len * 8)>>}
+  end
+
+  defp encode_gateway_id_24(_), do: {:error, :invalid_gateway_id}
 
   @doc "Encodes and sends a JSON `%DataAsdu{}` frame with automatic compression & signing policy."
   @spec send_data(Socket.t(), String.t(), DataAsdu.t(), keyword()) :: :ok | {:error, term()}
@@ -99,7 +133,7 @@ defmodule ExCEP.Transport.FrameChannel do
   @spec recv_frame(Socket.t(), binary(), keyword()) ::
           {:ok, Frame.t(), binary()} | {:error, term()}
   def recv_frame(socket, buffer \\ <<>>, opts \\ []) do
-    timeout = Keyword.get(opts, :timeout, 10_000)
+    timeout = Keyword.get(opts, :timeout, Config.get(:request_timeout_ms))
     deadline_ms = System.monotonic_time(:millisecond) + timeout
     do_recv_frame(socket, buffer, opts, deadline_ms)
   end

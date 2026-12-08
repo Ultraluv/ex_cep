@@ -11,26 +11,44 @@
 #   5. Model.IcdParser.parse_xml (+ Consistency.verify)
 #   6. Crypto.Cert.parse_cert (+ verify_cert), parse_private_key, parse_public_key
 #   7. Crypto.SM2.normalize_public_key & Crypto.SM4.decrypt_cbc / crypt_ctr
+#   8. Gateway.SubscriptionManager (apply_subscriptions / query_subscriptions on mutated DataAsdu & JSON)
+#   9. Gateway.FileTransfer (init_pull_state / append_segment incl. 0-byte file, bad FileSegNo, bad Base64)
+#  10. AuthAsdu.verify_embedded_signature & Frame.verify_signature on mutated auth/data frames
 
 defmodule ExCEP.FuzzRunner do
   import Bitwise
 
   alias ExCEP.Codec.{AuthAsdu, DataAsdu, Frame}
   alias ExCEP.Crypto.{Cert, NoopSigner, SM2, SM4}
+  alias ExCEP.Gateway.{FileTransfer, SubscriptionManager}
   alias ExCEP.Model.{Consistency, IcdParser, Parser}
 
-  @interesting_bytes [0x00, 0x01, 0x02, 0x03, 0x04, 0x07, 0x1F, 0x20, 0x7F, 0x80, 0x90, 0xEB, 0xFE, 0xFF]
+  @interesting_bytes [
+    0x00,
+    0x01,
+    0x02,
+    0x03,
+    0x04,
+    0x07,
+    0x1F,
+    0x20,
+    0x7F,
+    0x80,
+    0x90,
+    0xEB,
+    0xFE,
+    0xFF
+  ]
 
   def run(argv) do
     {iterations, seed} = parse_args(argv)
+
     :rand.seed(
       :exsss,
       {seed, bxor(seed, 0x9E3779B97F4A7C15), bxor(seed, 0xBF58476D1CE4E5B9)}
     )
 
-    IO.puts(
-      "=== ExCEP: Fuzzing all decoders (#{iterations} iterations, seed=#{seed}) ==="
-    )
+    IO.puts("=== ExCEP: Fuzzing all decoders (#{iterations} iterations, seed=#{seed}) ===")
 
     {_ca_pub, ca_priv} = SM2.generate_keypair()
     {:ok, ref_ca, _} = Cert.generate_cert(ca_priv, subject: %{"CN" => "FUZZ-CA", "O" => "CSG"})
@@ -65,7 +83,9 @@ defmodule ExCEP.FuzzRunner do
 
     IO.puts(
       "Deep-path hits: frame=#{stats.frame} stream_frames=#{stats.stream_frames} " <>
-        "auth=#{stats.auth} asdu=#{stats.asdu} model=#{stats.model} icd=#{stats.icd} " <>
+        "auth=#{stats.auth} embedded_auth=#{stats.embedded_auth} asdu=#{stats.asdu} " <>
+        "sub=#{stats.sub} file_xfer=#{stats.file_xfer} " <>
+        "model=#{stats.model} icd=#{stats.icd} " <>
         "cert=#{stats.cert} priv=#{stats.priv} pub=#{stats.pub}"
     )
   end
@@ -75,8 +95,10 @@ defmodule ExCEP.FuzzRunner do
 
     seed =
       seed ||
-        (<<s::unsigned-64>> = :crypto.strong_rand_bytes(8)
-         s)
+        (
+          <<s::unsigned-64>> = :crypto.strong_rand_bytes(8)
+          s
+        )
 
     {iters, seed}
   end
@@ -94,7 +116,10 @@ defmodule ExCEP.FuzzRunner do
       frame: 0,
       stream_frames: 0,
       auth: 0,
+      embedded_auth: 0,
       asdu: 0,
+      sub: 0,
+      file_xfer: 0,
       model: 0,
       icd: 0,
       cert: 0,
@@ -106,6 +131,15 @@ defmodule ExCEP.FuzzRunner do
   defp build_seed_corpus do
     asdu_json =
       ~s({"Head":{"FunName":"CtrlCmd","NodeId":"GW-1","Cot":"6","Mid":"1001","Timestamp":"2026-12-01 12:00:00.000"},"Data":{"DeviceId":"BRK_01","DataRefer":"PROT.SlrBrkCtlGGIO.1.YouGongYaoTiao","CtrlMode":1,"CtrlVal":"1000"}})
+
+    subs_asdu_json =
+      ~s({"Head":{"FunName":"DataSubs","NodeId":"GW-1","Cot":"6","Mid":"1002","Timestamp":"2026-12-01 12:00:00.000"},"Data":{"Subs":[{"Model":"CSG_BRK01_J_V1.00","Services":[{"ServiceId":"analog","AllDev":"0","DeviceList":["D1"],"AllData":"0","DataList":["PROT.MMXU.1.Ua"],"Spont":"1","Period":"60"}]}]}})
+
+    file_get_resp_json =
+      ~s({"Head":{"FunName":"FileGetResp","NodeId":"GW-1","Cot":"7","Mid":"1003","Timestamp":"2026-12-01 12:00:00.000"},"Data":{"CmdId":"1","Status":"0","FileCrc":"00000000","FileSize":"0","ModifyTime":"2026-12-01 12:00:00"}})
+
+    file_data_trans_json =
+      ~s({"Head":{"FunName":"FileDataTrans","NodeId":"GW-1","Cot":"6","Mid":"1004","Timestamp":"2026-12-01 12:00:00.000"},"Data":{"CmdId":"1","FileSegNo":"1","Content":"aGVsbG8=","Continue":"0"}})
 
     model_json =
       ~s({"schema":"Q/CSG XXXXXXX.1-202X simplified model","profile":{"model":"CSG_BRK01_J_V1.00","modelDesc":"Breaker","version":"V1.00","manufacturerId":"CSG","manufacturerDesc":"CSG","devType":"BRK01"},"services":[{"serviceId":"analog","description":"YC","DOs":[{"LDname":"PROT","LNtype":"SlrBrkMMXU","LNinst":"1","DOname":"GridActPwr","description":"P","DOtype":"MV","datatype":"Float","min":"","max":"","maxlength":"","step":"","unit":"kW","deadzonetype":"0","deadzoneval":"0.01"}]}]})
@@ -148,6 +182,17 @@ defmodule ExCEP.FuzzRunner do
         cipher: cipher
       )
 
+    {:ok, auth_sig} = ExCEP.Crypto.Signer.sign(sm2_signer, auth_req)
+    auth_req_embedded = <<auth_req::binary, auth_sig::binary>>
+
+    {:ok, f_auth_embedded} =
+      Frame.encode(%Frame{
+        gateway_id: "GW-FUZZ-01",
+        asdu: auth_req_embedded,
+        auth?: true,
+        signed?: false
+      })
+
     multi_stream = <<0xAA, 0xBB, 0xCC, f_plain::binary, f_zlib::binary>>
 
     {:ok, cert, cert_pem} = Cert.generate_cert(priv, subject: %{"CN" => "FUZZ-GW", "O" => "CSG"})
@@ -159,16 +204,21 @@ defmodule ExCEP.FuzzRunner do
 
     [
       asdu_json,
+      subs_asdu_json,
+      file_get_resp_json,
+      file_data_trans_json,
       model_json,
       icd_xml,
       String.duplicate("[", 80),
       ~s({"a":"\\uD83D\\uDE00\\n\\t\\"\\\\","n":-1.25e-10,"b":true}),
       auth_req,
+      auth_req_embedded,
       auth_resp,
       auth_conf,
       f_plain,
       f_zlib,
       f_full,
+      f_auth_embedded,
       multi_stream,
       cert_pem,
       cert.der,
@@ -264,11 +314,28 @@ defmodule ExCEP.FuzzRunner do
     sm4_iv = <<16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1>>
     cipher = {SM4, mode: :cbc, key: sm4_key, iv: sm4_iv}
 
-    # 1. Frame decoders (direct, SM4, sync-prefixed, and TCP chunked stream)
+    # 1. Frame decoders (direct, SM4, sync-prefixed, and TCP chunked stream) + embedded auth / frame verify
     stats =
       case Frame.decode_stream(bin, signer: noop) do
-        {:ok, [_ | _] = fs, _} -> %{stats | frame: stats.frame + length(fs)}
-        _ -> stats
+        {:ok, [_ | _] = fs, _} ->
+          emb_hits =
+            Enum.reduce(fs, 0, fn f, acc ->
+              _ = Frame.verify_signature(f, noop)
+
+              case AuthAsdu.verify_embedded_signature(f, noop) do
+                :ok when f.auth? -> acc + 1
+                _ -> acc
+              end
+            end)
+
+          %{
+            stats
+            | frame: stats.frame + length(fs),
+              embedded_auth: stats.embedded_auth + emb_hits
+          }
+
+        _ ->
+          stats
       end
 
     stats =
@@ -294,12 +361,57 @@ defmodule ExCEP.FuzzRunner do
           stats
       end
 
-    # 3. DataAsdu
+    # 3. DataAsdu + Service-layer state machines (SubscriptionManager & FileTransfer)
     stats =
       case DataAsdu.decode(bin) do
         {:ok, asdu} ->
           _ = DataAsdu.encode(asdu)
-          %{stats | asdu: stats.asdu + 1}
+
+          # Fuzz SubscriptionManager against untrusted Subs payloads
+          subs_payload = Map.get(asdu.data, "Subs")
+
+          {mgr, _resp} =
+            SubscriptionManager.apply_subscriptions(SubscriptionManager.new(), subs_payload)
+
+          _ = SubscriptionManager.query_subscriptions(mgr, subs_payload)
+          sub_hit = if is_list(subs_payload), do: 1, else: 0
+
+          # Fuzz FileTransfer pull state machine (normal + 0-byte declared limit)
+          file_hit =
+            case FileTransfer.init_pull_state("/fuzz.bin", asdu, max_bytes: 65_536) do
+              {:ok, xfer} ->
+                _ = FileTransfer.append_segment(xfer, asdu)
+                1
+
+              _ ->
+                0
+            end
+
+          zero_xfer = %{
+            cmd_id: "1",
+            path: "/empty.bin",
+            crc: "00000000",
+            size: "0",
+            next_seg_no: 1,
+            max_bytes: 65_536,
+            chunks: []
+          }
+
+          norm_xfer = %{zero_xfer | size: "1024"}
+          _ = FileTransfer.append_segment(zero_xfer, asdu)
+          _ = FileTransfer.append_segment(norm_xfer, asdu)
+
+          file_hit =
+            if asdu.head.fun_name in ["FileGetResp", "FileDataTrans"],
+              do: max(file_hit, 1),
+              else: file_hit
+
+          %{
+            stats
+            | asdu: stats.asdu + 1,
+              sub: stats.sub + sub_hit,
+              file_xfer: stats.file_xfer + file_hit
+          }
 
         _ ->
           stats

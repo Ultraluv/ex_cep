@@ -61,6 +61,9 @@ defmodule ExCEP.Transport.ConnectionParams do
         :business -> Config.get(:business_port)
       end
 
+    compat = Keyword.get(opts, :compat, %Compat{})
+    signer = opts |> Keyword.get(:signer) |> Compat.apply_signer(compat)
+
     %__MODULE__{
       host: Keyword.get(opts, :host, "127.0.0.1"),
       port: Keyword.get(opts, :port, default_port),
@@ -68,13 +71,13 @@ defmodule ExCEP.Transport.ConnectionParams do
       gateway_id: Keyword.get(opts, :gateway_id, "GW-001"),
       gateway_name: Keyword.get(opts, :gateway_name, Keyword.get(opts, :gateway_id, "GW-001")),
       local_ip: Keyword.get(opts, :local_ip),
-      signer: Keyword.get(opts, :signer),
+      signer: signer,
       cipher: Keyword.get(opts, :cipher),
       tls_options: Keyword.get(opts, :tls) || Keyword.get(opts, :tls_options),
-      compat: Keyword.get(opts, :compat, %Compat{}),
+      compat: compat,
       require_auth: Keyword.get(opts, :require_auth, Config.get(:require_auth)),
       sign_control: Keyword.get(opts, :sign_control, Config.get(:require_control_signature)),
-      compress: Keyword.get(opts, :compress, :auto),
+      compress: Keyword.get(opts, :compress, Config.get(:default_compress)),
       compress_threshold_bytes:
         Keyword.get(opts, :compress_threshold_bytes, Config.get(:compress_threshold_bytes)),
       heartbeat_interval_ms:
