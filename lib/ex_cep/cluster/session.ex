@@ -86,8 +86,16 @@ defmodule ExCEP.Cluster.Session do
   def close(session) do
     GenServer.stop(session, :normal)
   catch
-    :exit, _ -> :ok
+    :exit, reason ->
+      if expected_stop_exit?(reason), do: :ok, else: exit(reason)
   end
+
+  defp expected_stop_exit?(:noproc), do: true
+  defp expected_stop_exit?(:normal), do: true
+  defp expected_stop_exit?(:shutdown), do: true
+  defp expected_stop_exit?({:shutdown, _}), do: true
+  defp expected_stop_exit?({inner, _}), do: expected_stop_exit?(inner)
+  defp expected_stop_exit?(_), do: false
 
   # ---------------------------------------------------------------------------
   # GenServer Callbacks
