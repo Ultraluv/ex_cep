@@ -9,7 +9,7 @@ Add `ex_cep` to your `mix.exs` dependencies:
 ```elixir
 def deps do
   [
-    {:ex_cep, "~> 0.1.3"}
+    {:ex_cep, "~> 0.1.4"}
   ]
 end
 ```

@@ -58,20 +58,45 @@ defmodule ExCEP.Gateway.DualChannel do
 
   @impl true
   def init(opts) do
+    ExCEP.Telemetry.put_context(Keyword.get(opts, :telemetry_context))
     host = Keyword.get(opts, :host, "127.0.0.1")
     mgmt_port = Keyword.get(opts, :management_port, ExCEP.Config.get(:management_port))
     biz_port = Keyword.get(opts, :business_port, ExCEP.Config.get(:business_port))
     gateway_id = Keyword.get(opts, :gateway_id, "GW-001")
     auto_reconnect? = Keyword.get(opts, :auto_reconnect, false)
+    on_ch_connected = Keyword.get(opts, :on_channel_connected)
+    on_ch_disconnected = Keyword.get(opts, :on_channel_disconnected)
+    mgmt_overrides = Keyword.get(opts, :management_opts, [])
+    biz_overrides = Keyword.get(opts, :business_opts, [])
 
     base_opts =
       opts
-      |> Keyword.drop([:name, :management_port, :business_port, :port, :channel, :auto_reconnect])
+      |> Keyword.drop([
+        :name,
+        :management_port,
+        :business_port,
+        :port,
+        :channel,
+        :auto_reconnect,
+        :management_opts,
+        :business_opts,
+        :on_channel_connected,
+        :on_channel_disconnected
+      ])
       |> Keyword.put(:host, host)
       |> Keyword.put(:gateway_id, gateway_id)
 
-    mgmt_opts = Keyword.merge(base_opts, channel: :management, port: mgmt_port)
-    biz_opts = Keyword.merge(base_opts, channel: :business, port: biz_port)
+    mgmt_opts =
+      base_opts
+      |> Keyword.merge(mgmt_overrides)
+      |> Keyword.merge(channel: :management, port: mgmt_port)
+      |> maybe_wrap_channel_callbacks(:management, on_ch_connected, on_ch_disconnected)
+
+    biz_opts =
+      base_opts
+      |> Keyword.merge(biz_overrides)
+      |> Keyword.merge(channel: :business, port: biz_port)
+      |> maybe_wrap_channel_callbacks(:business, on_ch_connected, on_ch_disconnected)
 
     if auto_reconnect? do
       {:ok, mgmt_worker} = ReconnectWorker.start_link(mgmt_opts)
@@ -139,10 +164,106 @@ defmodule ExCEP.Gateway.DualChannel do
   end
 
   def handle_call(:channels, _from, state),
-    do: {:reply, {state.mgmt_client, state.biz_client}, state}
+    do: {:reply, {resolve_mgmt(state), resolve_biz(state)}, state}
 
-  def handle_call(:management, _from, state), do: {:reply, state.mgmt_client, state}
-  def handle_call(:business, _from, state), do: {:reply, state.biz_client, state}
+  def handle_call(:management, _from, state), do: {:reply, resolve_mgmt(state), state}
+  def handle_call(:business, _from, state), do: {:reply, resolve_biz(state), state}
+
+  @impl true
+  def terminate(_reason, %{auto_reconnect?: true} = state) do
+    if state.mgmt_worker && Process.alive?(state.mgmt_worker),
+      do: ReconnectWorker.close(state.mgmt_worker)
+
+    if state.biz_worker && Process.alive?(state.biz_worker),
+      do: ReconnectWorker.close(state.biz_worker)
+
+    :ok
+  end
+
+  def terminate(_reason, state) do
+    if state.mgmt_client && Process.alive?(state.mgmt_client) do
+      try do
+        Client.close(state.mgmt_client)
+      catch
+        :exit, _ -> :ok
+      end
+    end
+
+    if state.biz_client && Process.alive?(state.biz_client) do
+      try do
+        Client.close(state.biz_client)
+      catch
+        :exit, _ -> :ok
+      end
+    end
+
+    :ok
+  end
+
+  defp resolve_mgmt(%{auto_reconnect?: true, mgmt_worker: mw, mgmt_client: fallback}) do
+    if mw && Process.alive?(mw) do
+      try do
+        ReconnectWorker.get_client(mw)
+      catch
+        :exit, _ -> fallback
+      end
+    else
+      fallback
+    end
+  end
+
+  defp resolve_mgmt(%{mgmt_client: mc}), do: mc
+
+  defp resolve_biz(%{auto_reconnect?: true, biz_worker: bw, biz_client: fallback}) do
+    if bw && Process.alive?(bw) do
+      try do
+        ReconnectWorker.get_client(bw)
+      catch
+        :exit, _ -> fallback
+      end
+    else
+      fallback
+    end
+  end
+
+  defp resolve_biz(%{biz_client: bc}), do: bc
+
+  defp maybe_wrap_channel_callbacks(opts, channel, on_ch_conn, on_ch_disc) do
+    opts =
+      if on_ch_conn != nil and not Keyword.has_key?(opts, :on_connected) do
+        Keyword.put(opts, :on_connected, fn client, conn_id ->
+          invoke_channel_connected(on_ch_conn, channel, client, conn_id)
+        end)
+      else
+        opts
+      end
+
+    if on_ch_disc != nil and not Keyword.has_key?(opts, :on_disconnected) do
+      Keyword.put(opts, :on_disconnected, fn reason ->
+        invoke_channel_disconnected(on_ch_disc, channel, reason)
+      end)
+    else
+      opts
+    end
+  end
+
+  defp invoke_channel_connected(fun, ch, client, cid) when is_function(fun, 3),
+    do: fun.(ch, client, cid)
+
+  defp invoke_channel_connected(fun, ch, client, _cid) when is_function(fun, 2),
+    do: fun.(ch, client)
+
+  defp invoke_channel_connected({m, f, extra}, ch, client, cid) do
+    if function_exported?(m, f, length(extra) + 3),
+      do: apply(m, f, [ch, client, cid | extra]),
+      else: apply(m, f, [ch, client | extra])
+  end
+
+  defp invoke_channel_disconnected(fun, ch, reason) when is_function(fun, 2),
+    do: fun.(ch, reason)
+
+  defp invoke_channel_disconnected({m, f, extra}, ch, reason),
+    do: apply(m, f, [ch, reason | extra])
 
   defp current_status(%{auto_reconnect?: true, mgmt_worker: mw, biz_worker: bw}) do
     %{

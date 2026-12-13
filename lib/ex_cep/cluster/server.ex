@@ -167,7 +167,9 @@ defmodule ExCEP.Cluster.Server do
         ]
 
         server_pid = self()
-        acceptor = spawn_link(fn -> accept_loop(listen_socket, server_pid, session_opts) end)
+
+        {acceptor, _ref} =
+          spawn_monitor(fn -> accept_loop(listen_socket, server_pid, session_opts) end)
 
         Telemetry.execute([:ex_cep, :cluster, :server, :start], %{}, %{
           port: bound_port,
@@ -240,6 +242,27 @@ defmodule ExCEP.Cluster.Server do
     {:noreply, remove_session(state, pid)}
   end
 
+  def handle_info({:DOWN, _ref, :process, pid, :normal}, %{acceptor_pid: pid} = state) do
+    {:noreply, %{state | acceptor_pid: nil}}
+  end
+
+  def handle_info({:DOWN, _ref, :process, pid, reason}, %{acceptor_pid: pid} = state) do
+    Logger.error(
+      "[ExCEP.Cluster.Server] Acceptor exited unexpectedly: #{inspect(reason)}, restarting"
+    )
+
+    if state.listen_socket != nil and match?({:ok, _}, Socket.sockname(state.listen_socket)) do
+      server_pid = self()
+
+      {new_acceptor, _ref} =
+        spawn_monitor(fn -> accept_loop(state.listen_socket, server_pid, state.session_opts) end)
+
+      {:noreply, %{state | acceptor_pid: new_acceptor}}
+    else
+      {:noreply, %{state | acceptor_pid: nil}}
+    end
+  end
+
   def handle_info({:DOWN, _ref, :process, pid, _reason}, state) do
     {:noreply, remove_session(state, pid)}
   end
@@ -296,6 +319,19 @@ defmodule ExCEP.Cluster.Server do
         if current_conns >= max_conns do
           Logger.warning(
             "[ExCEP.Cluster.Server] Rejected connection: max_connections (#{max_conns}) reached"
+          )
+
+          Telemetry.execute(
+            [:ex_cep, :cluster, :connection, :rejected],
+            %{count: 1},
+            Telemetry.merge_context(
+              Keyword.get(session_opts, :telemetry_context),
+              %{
+                channel: Keyword.get(session_opts, :channel),
+                max_connections: max_conns,
+                reason: :max_connections
+              }
+            )
           )
 
           Socket.close(client_socket)

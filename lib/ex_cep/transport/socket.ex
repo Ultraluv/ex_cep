@@ -23,9 +23,7 @@ defmodule ExCEP.Transport.Socket do
     base_opts = [:binary, {:packet, :raw}, {:active, false}, {:keepalive, keepalive}] ++ inet_opts
 
     if is_list(tls_opts) do
-      hardened_tls =
-        tls_opts
-        |> Keyword.put_new(:versions, @default_tls_versions)
+      hardened_tls = resolve_tls_options(host_arg, tls_opts)
 
       case :ssl.connect(host_arg, port, base_opts ++ hardened_tls, timeout) do
         {:ok, sock} -> {:ok, {:tls, sock}}
@@ -36,6 +34,46 @@ defmodule ExCEP.Transport.Socket do
         {:ok, sock} -> {:ok, {:tcp, sock}}
         {:error, _} = err -> err
       end
+    end
+  end
+
+  @doc false
+  @spec resolve_tls_options(charlist() | :inet.ip_address(), keyword()) :: keyword()
+  def resolve_tls_options(host_arg, tls_opts) when is_list(tls_opts) do
+    opts = Keyword.put_new(tls_opts, :versions, @default_tls_versions)
+
+    has_verify? = Keyword.has_key?(opts, :verify)
+    has_ca? = Keyword.has_key?(opts, :cacerts) or Keyword.has_key?(opts, :cacertfile)
+
+    opts =
+      cond do
+        has_verify? ->
+          opts
+
+        has_ca? ->
+          Keyword.put(opts, :verify, :verify_peer)
+
+        true ->
+          default_ca_opts() ++ [verify: :verify_peer] ++ opts
+      end
+
+    if is_list(host_arg) and not Keyword.has_key?(opts, :server_name_indication) do
+      sni = :string.trim(host_arg, :trailing, ~c".")
+      Keyword.put(opts, :server_name_indication, sni)
+    else
+      opts
+    end
+  end
+
+  defp default_ca_opts do
+    if function_exported?(:public_key, :cacerts_get, 0) do
+      try do
+        [cacerts: :public_key.cacerts_get()]
+      rescue
+        _ -> []
+      end
+    else
+      []
     end
   end
 

@@ -38,6 +38,7 @@ defmodule ExCEP.Telemetry do
 
   ### Cluster Server (`ExCEP.Cluster.*`)
   - `[:ex_cep, :cluster, :server, :start | :stop]`
+  - `[:ex_cep, :cluster, :connection, :rejected]`
   - `[:ex_cep, :cluster, :session, :opened | :authenticated | :closed]`
   - `[:ex_cep, :cluster, :request, :start | :stop | :exception]`
   - `[:ex_cep, :cluster, :report, :received]`
@@ -92,6 +93,7 @@ defmodule ExCEP.Telemetry do
     [:ex_cep, :gateway, :report, :sent],
     [:ex_cep, :cluster, :server, :start],
     [:ex_cep, :cluster, :server, :stop],
+    [:ex_cep, :cluster, :connection, :rejected],
     [:ex_cep, :cluster, :session, :opened],
     [:ex_cep, :cluster, :session, :authenticated],
     [:ex_cep, :cluster, :session, :closed],

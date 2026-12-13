@@ -485,6 +485,10 @@ defmodule ExCEP.Cluster.Session do
         %{state | buffer: rest}
 
       {:error, reason} ->
+        if state.buffer != <<>> and state.socket != nil and Telemetry.raw_frame_enabled?() do
+          Telemetry.raw_frame(:rx, elem(state.socket, 0), state.buffer, true)
+        end
+
         Telemetry.execute([:ex_cep, :frame, :decode_error], %{}, %{
           role: :cluster,
           gateway_id: state.gateway_id,

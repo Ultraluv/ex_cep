@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.4
+
+### Added
+- **Session generation & state inspection**: exposed `ExCEP.Gateway.Client.conn_id/1`, `ExCEP.Gateway.ReconnectWorker.conn_id/1`, `ExCEP.Gateway.Client.state/1` (sanitized summary), 2-arity `on_connected(client, conn_id)` on `ReconnectWorker`, and per-request `:telemetry_context` on `Client.request/3` and `Client.send_asdu/3`.
+- **Channel-aware `ExCEP.Gateway.DualChannel`**: added `:management_opts` / `:business_opts`, `:on_channel_connected` (`(channel, client)` / `(channel, client, conn_id)`), `:on_channel_disconnected` (`(channel, reason)`), `Telemetry.put_context/1`, and graceful `terminate/2` channel shutdown.
+- **Confirmed spontaneous retry loop in `ExCEP.Gateway.ReportScheduler`**: advances `last_reported` only after `DataSpontResp` confirms `Status == "0"`, queues failed/disconnected spontaneous updates in a bounded retry queue (`:max_retry_queue`, `:retry_interval_ms`), supports `:on_delivery`, `notify_connected/1`, `retry_queue_size/1`, and binding to `:reconnect_worker` / `:dual_channel` / `:client_resolver` while preserving TS2.1 deadband filtering.
+- **Cluster rejection telemetry & TLS security defaults**: added `[:ex_cep, :cluster, :connection, :rejected]` on `max_connections` rejection and defaulted `ExCEP.Transport.Socket` TLS clients to `verify: :verify_peer` + `:public_key.cacerts_get()` + automatic hostname `:server_name_indication` (preserving explicit `verify: :verify_none` overrides).
+
+### Fixed
+- **Graceful `Socket.setopts/2` error handling in `ExCEP.Gateway.Client`**: handled peer disconnects right after auth completion cleanly instead of raising `MatchError`, and honored per-connection `params.request_timeout_ms` as the default timeout for `Client.request/3`.
+- **Crash isolation**: `ReconnectWorker` now traps exits and automatically restarts and reconnects if its internal `Client` exits unexpectedly; `Cluster.Server` monitors `accept_loop` via `spawn_monitor` and automatically restarts the acceptor on unexpected crash without dropping active sessions.
+- **Malformed frame observability**: emitted redacted `:rx` `[:ex_cep, :raw_frame]` (`bytes: :redacted, redacted?: true`) when `Frame.decode_next/2` fails in `Gateway.Client`, `Cluster.Session`, and handshake `FrameChannel.recv_frame/3`, and emitted `[:ex_cep, :frame, :decode_error]` when `DataAsdu.decode/1` fails in `Gateway.Client`.
+
 ## 0.1.3
 
 ### Added

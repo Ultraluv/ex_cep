@@ -171,6 +171,10 @@ defmodule ExCEP.Transport.FrameChannel do
         end
 
       {:error, _} = err ->
+        if buffer != <<>> and Telemetry.raw_frame_enabled?() do
+          Telemetry.raw_frame(:rx, elem(socket, 0), buffer, true)
+        end
+
         err
     end
   end
