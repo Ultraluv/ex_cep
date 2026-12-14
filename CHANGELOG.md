@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5
+
+### Fixed & Enhanced
+- **Supervised `DualChannel` graceful shutdown**: enabled `Process.flag(:trap_exit, true)` in `ExCEP.Gateway.DualChannel`, handled `{:EXIT, _, _}`, and guarded `ReconnectWorker.close/1` calls in `terminate/2` (`auto_reconnect?: true`) with `try/catch :exit`.
+- **Disconnect `conn_id` correlation**: passed the active session `conn_id` to `on_disconnected` (arity-compatible: 1-arity `(reason)` or 2-arity `(reason, conn_id)`) in `ExCEP.Gateway.ReconnectWorker` and to `on_channel_disconnected` (arity-compatible: 2-arity `(channel, reason)` or 3-arity `(channel, reason, conn_id)`) in `ExCEP.Gateway.DualChannel`.
+
 ## 0.1.4
 
 ### Added

@@ -28,7 +28,8 @@ defmodule ExCEP.Gateway.ReconnectWorker do
     max_backoff_ms: 15_000,
     current_backoff_ms: 500,
     attempt: 0,
-    connected?: false
+    connected?: false,
+    last_conn_id: nil
   ]
 
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -176,6 +177,7 @@ defmodule ExCEP.Gateway.ReconnectWorker do
          %{
            state
            | connected?: true,
+             last_conn_id: cid,
              current_backoff_ms: state.initial_backoff_ms,
              attempt: 0,
              reconnect_timer: nil
@@ -225,7 +227,7 @@ defmodule ExCEP.Gateway.ReconnectWorker do
   end
 
   def handle_info({:cep_disconnected, reason}, state) do
-    invoke_cb(state.on_disconnected, [reason])
+    invoke_on_disconnected(state.on_disconnected, reason, state.last_conn_id)
     if state.reconnect_timer, do: Process.cancel_timer(state.reconnect_timer)
     delay = state.initial_backoff_ms
     attempt = 1
@@ -253,7 +255,7 @@ defmodule ExCEP.Gateway.ReconnectWorker do
     if state.connect_task_ref, do: Process.demonitor(state.connect_task_ref, [:flush])
     if state.connect_task_pid, do: Process.exit(state.connect_task_pid, :kill)
 
-    invoke_cb(state.on_disconnected, [reason])
+    invoke_on_disconnected(state.on_disconnected, reason, state.last_conn_id)
 
     {:ok, new_client} = Client.start_link(state.client_opts)
     delay = state.initial_backoff_ms
@@ -340,12 +342,29 @@ defmodule ExCEP.Gateway.ReconnectWorker do
       :ok
   end
 
-  defp invoke_cb(nil, _args), do: :ok
+  defp invoke_on_disconnected(nil, _reason, _conn_id), do: :ok
 
-  defp invoke_cb(cb, args) do
-    case cb do
-      fun when is_function(fun) -> apply(fun, args)
-      {m, f, extra} -> apply(m, f, args ++ extra)
+  defp invoke_on_disconnected(fun, reason, conn_id) when is_function(fun, 2) do
+    fun.(reason, conn_id)
+  rescue
+    e ->
+      Logger.warning("[ExCEP.Gateway.ReconnectWorker] Callback raised: #{Exception.message(e)}")
+      :ok
+  end
+
+  defp invoke_on_disconnected(fun, reason, _conn_id) when is_function(fun, 1) do
+    fun.(reason)
+  rescue
+    e ->
+      Logger.warning("[ExCEP.Gateway.ReconnectWorker] Callback raised: #{Exception.message(e)}")
+      :ok
+  end
+
+  defp invoke_on_disconnected({m, f, extra}, reason, conn_id) do
+    if function_exported?(m, f, length(extra) + 2) do
+      apply(m, f, [reason, conn_id | extra])
+    else
+      apply(m, f, [reason | extra])
     end
   rescue
     e ->

@@ -58,6 +58,7 @@ defmodule ExCEP.Gateway.DualChannel do
 
   @impl true
   def init(opts) do
+    Process.flag(:trap_exit, true)
     ExCEP.Telemetry.put_context(Keyword.get(opts, :telemetry_context))
     host = Keyword.get(opts, :host, "127.0.0.1")
     mgmt_port = Keyword.get(opts, :management_port, ExCEP.Config.get(:management_port))
@@ -170,12 +171,26 @@ defmodule ExCEP.Gateway.DualChannel do
   def handle_call(:business, _from, state), do: {:reply, resolve_biz(state), state}
 
   @impl true
-  def terminate(_reason, %{auto_reconnect?: true} = state) do
-    if state.mgmt_worker && Process.alive?(state.mgmt_worker),
-      do: ReconnectWorker.close(state.mgmt_worker)
+  def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
+  def handle_info(_msg, state), do: {:noreply, state}
 
-    if state.biz_worker && Process.alive?(state.biz_worker),
-      do: ReconnectWorker.close(state.biz_worker)
+  @impl true
+  def terminate(_reason, %{auto_reconnect?: true} = state) do
+    if state.mgmt_worker && Process.alive?(state.mgmt_worker) do
+      try do
+        ReconnectWorker.close(state.mgmt_worker)
+      catch
+        :exit, _ -> :ok
+      end
+    end
+
+    if state.biz_worker && Process.alive?(state.biz_worker) do
+      try do
+        ReconnectWorker.close(state.biz_worker)
+      catch
+        :exit, _ -> :ok
+      end
+    end
 
     :ok
   end
@@ -239,8 +254,8 @@ defmodule ExCEP.Gateway.DualChannel do
       end
 
     if on_ch_disc != nil and not Keyword.has_key?(opts, :on_disconnected) do
-      Keyword.put(opts, :on_disconnected, fn reason ->
-        invoke_channel_disconnected(on_ch_disc, channel, reason)
+      Keyword.put(opts, :on_disconnected, fn reason, conn_id ->
+        invoke_channel_disconnected(on_ch_disc, channel, reason, conn_id)
       end)
     else
       opts
@@ -259,11 +274,17 @@ defmodule ExCEP.Gateway.DualChannel do
       else: apply(m, f, [ch, client | extra])
   end
 
-  defp invoke_channel_disconnected(fun, ch, reason) when is_function(fun, 2),
+  defp invoke_channel_disconnected(fun, ch, reason, cid) when is_function(fun, 3),
+    do: fun.(ch, reason, cid)
+
+  defp invoke_channel_disconnected(fun, ch, reason, _cid) when is_function(fun, 2),
     do: fun.(ch, reason)
 
-  defp invoke_channel_disconnected({m, f, extra}, ch, reason),
-    do: apply(m, f, [ch, reason | extra])
+  defp invoke_channel_disconnected({m, f, extra}, ch, reason, cid) do
+    if function_exported?(m, f, length(extra) + 3),
+      do: apply(m, f, [ch, reason, cid | extra]),
+      else: apply(m, f, [ch, reason | extra])
+  end
 
   defp current_status(%{auto_reconnect?: true, mgmt_worker: mw, biz_worker: bw}) do
     %{
